@@ -1,0 +1,31 @@
+/target/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+*.iml
+
+# Environment
+.env
+.env.local
+.env.*.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+logs/
+
+# Test artifacts
+tmp/
+temp/
+*.tmp
+
+# Backup files
+*.bak
+*.orig
