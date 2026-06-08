@@ -1,5 +1,11 @@
 use anyhow::{Context, Result};
-use axum::{extract::Query, http::StatusCode, response::Json, routing::get, Router};
+use axum::{
+    extract::Query,
+    http::StatusCode,
+    response::Json as JsonRes,
+    routing::{get, post},
+    Router,
+};
 use chrono::Utc;
 use mailparse::{parse_mail, MailHeaderMap};
 use redis::AsyncCommands;
@@ -416,14 +422,36 @@ struct HealthResponse {
     codes_missed: u64,
 }
 
+#[derive(Deserialize)]
+struct BatchCodeRequest {
+    emails: Vec<String>,
+    wait_mode: String,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct SingleCodeResult {
+    code: String,
+    received_at: String,
+    ttl_seconds: i64,
+}
+
+#[derive(Serialize)]
+struct BatchCodeResponse {
+    codes: HashMap<String, SingleCodeResult>,
+    pending: Vec<String>,
+    timed_out: bool,
+}
+
 // ---------------------------------------------------------------------------
 // HTTP Handlers
 // ---------------------------------------------------------------------------
 
 async fn health_handler(
     axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
-) -> Json<HealthResponse> {
-    Json(HealthResponse {
+) -> JsonRes<HealthResponse> {
+    JsonRes(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
         smtp_sessions: state.stats.sessions_accepted.load(Ordering::Relaxed),
@@ -437,7 +465,7 @@ async fn get_code_handler(
     Query(params): Query<CodeQuery>,
     axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
     auth_header: axum::http::HeaderMap,
-) -> Result<Json<CodeResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<JsonRes<CodeResponse>, (StatusCode, JsonRes<ErrorResponse>)> {
     // 认证检查
     let auth = auth_header
         .get("authorization")
@@ -446,7 +474,7 @@ async fn get_code_handler(
     if auth != format!("Bearer {}", state.config.api_token) {
         return Err((
             StatusCode::UNAUTHORIZED,
-            Json(ErrorResponse {
+            JsonRes(ErrorResponse {
                 error: "unauthorized",
                 message: "Invalid or missing Bearer token",
             }),
@@ -458,7 +486,7 @@ async fn get_code_handler(
     if !email.ends_with(&domain_suffix) {
         return Err((
             StatusCode::BAD_REQUEST,
-            Json(ErrorResponse {
+            JsonRes(ErrorResponse {
                 error: "invalid_email",
                 message: "Email must belong to the configured domain",
             }),
@@ -471,7 +499,7 @@ async fn get_code_handler(
     let data: HashMap<String, String> = conn.hgetall(&key).await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
+            JsonRes(ErrorResponse {
                 error: "internal_error",
                 message: "Redis query failed",
             }),
@@ -481,7 +509,7 @@ async fn get_code_handler(
     if data.is_empty() {
         return Err((
             StatusCode::NOT_FOUND,
-            Json(ErrorResponse {
+            JsonRes(ErrorResponse {
                 error: "code_not_found",
                 message: "验证码尚未到达或已过期",
             }),
@@ -490,11 +518,147 @@ async fn get_code_handler(
 
     let ttl: i64 = conn.ttl(&key).await.unwrap_or(-1);
 
-    Ok(Json(CodeResponse {
+    Ok(JsonRes(CodeResponse {
         email,
         code: data.get("code").cloned().unwrap_or_default(),
         received_at: data.get("received_at").cloned().unwrap_or_default(),
         ttl_seconds: ttl,
+    }))
+}
+
+fn validate_batch_request(
+    emails: &[&str],
+    wait_mode: &str,
+    timeout_seconds: u64,
+    domain: &str,
+) -> Result<(), (&'static str, &'static str)> {
+    if emails.is_empty() {
+        return Err(("invalid_request", "emails cannot be empty"));
+    }
+    if emails.len() > 50 {
+        return Err(("invalid_request", "emails cannot exceed 50"));
+    }
+    if !["none", "any", "all"].contains(&wait_mode) {
+        return Err(("invalid_request", "invalid wait_mode"));
+    }
+    if timeout_seconds > 60 {
+        return Err(("invalid_request", "timeout_seconds cannot exceed 60"));
+    }
+    let domain_suffix = format!("@{}", domain.to_lowercase());
+    for email in emails {
+        if !email.ends_with(&domain_suffix) {
+            return Err((
+                "invalid_email",
+                "Email must belong to the configured domain",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn should_return(wait_mode: &str, found: usize, total: usize) -> bool {
+    match wait_mode {
+        "none" => true,
+        "any" => found > 0,
+        "all" => found == total,
+        _ => true,
+    }
+}
+
+async fn get_codes_handler(
+    axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
+    auth_header: axum::http::HeaderMap,
+    axum::extract::Json(request): axum::extract::Json<BatchCodeRequest>,
+) -> Result<JsonRes<BatchCodeResponse>, (StatusCode, JsonRes<ErrorResponse>)> {
+    let auth = auth_header
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", state.config.api_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            JsonRes(ErrorResponse {
+                error: "unauthorized",
+                message: "Invalid or missing Bearer token",
+            }),
+        ));
+    }
+
+    let wait_mode = request.wait_mode.trim().to_lowercase();
+    let timeout_seconds = request.timeout_seconds.unwrap_or(10).min(60);
+
+    let mut seen = std::collections::HashSet::new();
+    let emails: Vec<String> = request
+        .emails
+        .iter()
+        .map(|e| e.trim().to_lowercase())
+        .filter(|e| seen.insert(e.clone()))
+        .collect();
+    let emails_ref: Vec<&str> = emails.iter().map(|e| e.as_str()).collect();
+
+    if let Err((error, message)) = validate_batch_request(
+        &emails_ref,
+        &wait_mode,
+        timeout_seconds,
+        &state.config.domain,
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            JsonRes(ErrorResponse { error, message }),
+        ));
+    }
+
+    let mut conn = state.redis.clone();
+    let deadline = if wait_mode == "none" {
+        tokio::time::Instant::now()
+    } else {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds)
+    };
+
+    let mut codes: HashMap<String, SingleCodeResult> = HashMap::new();
+    let mut timed_out = false;
+
+    loop {
+        for email in &emails {
+            if codes.contains_key(email) {
+                continue;
+            }
+            let key = format!("simple:mail:code:{}", email);
+            let data: HashMap<String, String> = conn.hgetall(&key).await.unwrap_or_default();
+            if !data.is_empty() {
+                let ttl: i64 = conn.ttl(&key).await.unwrap_or(-1);
+                codes.insert(
+                    email.clone(),
+                    SingleCodeResult {
+                        code: data.get("code").cloned().unwrap_or_default(),
+                        received_at: data.get("received_at").cloned().unwrap_or_default(),
+                        ttl_seconds: ttl,
+                    },
+                );
+            }
+        }
+
+        if should_return(&wait_mode, codes.len(), emails.len()) {
+            break;
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    let pending: Vec<String> = emails
+        .into_iter()
+        .filter(|e| !codes.contains_key(e))
+        .collect();
+
+    Ok(JsonRes(BatchCodeResponse {
+        codes,
+        pending,
+        timed_out,
     }))
 }
 
@@ -578,6 +742,7 @@ async fn main() -> Result<()> {
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/v1/code", get(get_code_handler))
+        .route("/v1/codes", post(get_codes_handler))
         .with_state(api_state);
 
     let api_listener = TcpListener::bind(config.api_bind).await?;
@@ -696,5 +861,94 @@ mod tests {
         assert!(is_domain_match("user@box.test", "box.test"));
         assert!(!is_domain_match("user@away.test", "box.test"));
         assert!(is_domain_match("USER@BOX.TEST", "box.test"));
+    }
+
+    #[test]
+    fn test_validate_batch_request_empty_emails() {
+        assert_eq!(
+            validate_batch_request(&[], "none", 10, "box.test"),
+            Err(("invalid_request", "emails cannot be empty"))
+        );
+    }
+
+    #[test]
+    fn test_validate_batch_request_too_many_emails() {
+        let emails: Vec<String> = (0..51).map(|i| format!("user{}@box.test", i)).collect();
+        let emails_ref: Vec<&str> = emails.iter().map(|e| e.as_str()).collect();
+        assert_eq!(
+            validate_batch_request(&emails_ref, "none", 10, "box.test"),
+            Err(("invalid_request", "emails cannot exceed 50"))
+        );
+    }
+
+    #[test]
+    fn test_validate_batch_request_invalid_wait_mode() {
+        assert_eq!(
+            validate_batch_request(&["a@box.test"], "fast", 10, "box.test"),
+            Err(("invalid_request", "invalid wait_mode"))
+        );
+    }
+
+    #[test]
+    fn test_validate_batch_request_timeout_too_large() {
+        assert_eq!(
+            validate_batch_request(&["a@box.test"], "any", 61, "box.test"),
+            Err(("invalid_request", "timeout_seconds cannot exceed 60"))
+        );
+    }
+
+    #[test]
+    fn test_validate_batch_request_invalid_domain() {
+        assert_eq!(
+            validate_batch_request(&["a@away.test"], "none", 10, "box.test"),
+            Err((
+                "invalid_email",
+                "Email must belong to the configured domain"
+            ))
+        );
+    }
+
+    #[test]
+    fn test_validate_batch_request_valid() {
+        assert!(
+            validate_batch_request(&["a@box.test", "b@box.test"], "any", 30, "box.test").is_ok()
+        );
+    }
+
+    #[test]
+    fn test_should_return_none() {
+        assert!(should_return("none", 0, 5));
+        assert!(should_return("none", 3, 5));
+        assert!(should_return("none", 5, 5));
+    }
+
+    #[test]
+    fn test_should_return_any() {
+        assert!(!should_return("any", 0, 5));
+        assert!(should_return("any", 1, 5));
+        assert!(should_return("any", 5, 5));
+    }
+
+    #[test]
+    fn test_should_return_all() {
+        assert!(!should_return("all", 0, 5));
+        assert!(!should_return("all", 3, 5));
+        assert!(should_return("all", 5, 5));
+    }
+
+    #[test]
+    fn test_batch_code_request_timeout_default() {
+        let req: BatchCodeRequest =
+            serde_json::from_str(r#"{"emails":["a@box.test"],"wait_mode":"none"}"#).unwrap();
+        assert_eq!(req.timeout_seconds, None);
+    }
+
+    #[test]
+    fn test_batch_code_request_timeout_provided() {
+        let req: BatchCodeRequest = serde_json::from_str(
+            r#"{"emails":["a@box.test"],"wait_mode":"none","timeout_seconds":25}"#,
+        )
+        .unwrap();
+        assert_eq!(req.timeout_seconds, Some(25));
     }
 }
