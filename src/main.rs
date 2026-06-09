@@ -268,7 +268,8 @@ impl SmtpSession {
             self.stats.incr_missed();
         }
 
-        // 存档原始邮件
+        // 存档正文和原始邮件
+        self.store_body(&to_addr, &body).await?;
         self.archive_email(&to_addr, data).await?;
 
         Ok(())
@@ -289,12 +290,28 @@ impl SmtpSession {
     }
 
     async fn archive_email(&self, email: &str, raw: &[u8]) -> Result<()> {
-        let ts = Utc::now().timestamp();
-        let key = format!("simple:mail:archive:{}:{}", email.to_lowercase(), ts);
+        let key = format!("simple:mail:raw:{}", email.to_lowercase());
+        let now = Utc::now().to_rfc3339();
+        let raw_str = String::from_utf8_lossy(raw);
         let mut conn = self.redis.clone();
         redis::pipe()
             .atomic()
-            .set(&key, raw)
+            .hset(&key, "raw", raw_str.as_ref())
+            .hset(&key, "received_at", now)
+            .expire(&key, self.config.archive_ttl as i64)
+            .query_async::<_, ()>(&mut conn)
+            .await?;
+        Ok(())
+    }
+
+    async fn store_body(&self, email: &str, body: &str) -> Result<()> {
+        let key = format!("simple:mail:body:{}", email.to_lowercase());
+        let now = Utc::now().to_rfc3339();
+        let mut conn = self.redis.clone();
+        redis::pipe()
+            .atomic()
+            .hset(&key, "body", body)
+            .hset(&key, "received_at", now)
             .expire(&key, self.config.archive_ttl as i64)
             .query_async::<_, ()>(&mut conn)
             .await?;
@@ -442,6 +459,20 @@ struct BatchCodeResponse {
     codes: HashMap<String, SingleCodeResult>,
     pending: Vec<String>,
     timed_out: bool,
+}
+
+#[derive(Serialize)]
+struct EmailBodyResponse {
+    email: String,
+    body: String,
+    received_at: String,
+}
+
+#[derive(Serialize)]
+struct EmailRawResponse {
+    email: String,
+    raw: String,
+    received_at: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -662,6 +693,128 @@ async fn get_codes_handler(
     }))
 }
 
+async fn get_email_body_handler(
+    Query(params): Query<CodeQuery>,
+    axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
+    auth_header: axum::http::HeaderMap,
+) -> Result<JsonRes<EmailBodyResponse>, (StatusCode, JsonRes<ErrorResponse>)> {
+    let auth = auth_header
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", state.config.api_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            JsonRes(ErrorResponse {
+                error: "unauthorized",
+                message: "Invalid or missing Bearer token",
+            }),
+        ));
+    }
+
+    let email = params.email.trim().to_lowercase();
+    let domain_suffix = format!("@{}", state.config.domain.to_lowercase());
+    if !email.ends_with(&domain_suffix) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            JsonRes(ErrorResponse {
+                error: "invalid_email",
+                message: "Email must belong to the configured domain",
+            }),
+        ));
+    }
+
+    let key = format!("simple:mail:body:{}", email);
+    let mut conn = state.redis.clone();
+
+    let data: HashMap<String, String> = conn.hgetall(&key).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            JsonRes(ErrorResponse {
+                error: "internal_error",
+                message: "Redis query failed",
+            }),
+        )
+    })?;
+
+    if data.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            JsonRes(ErrorResponse {
+                error: "body_not_found",
+                message: "邮件正文尚未到达或已过期",
+            }),
+        ));
+    }
+
+    Ok(JsonRes(EmailBodyResponse {
+        email,
+        body: data.get("body").cloned().unwrap_or_default(),
+        received_at: data.get("received_at").cloned().unwrap_or_default(),
+    }))
+}
+
+async fn get_email_raw_handler(
+    Query(params): Query<CodeQuery>,
+    axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
+    auth_header: axum::http::HeaderMap,
+) -> Result<JsonRes<EmailRawResponse>, (StatusCode, JsonRes<ErrorResponse>)> {
+    let auth = auth_header
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if auth != format!("Bearer {}", state.config.api_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            JsonRes(ErrorResponse {
+                error: "unauthorized",
+                message: "Invalid or missing Bearer token",
+            }),
+        ));
+    }
+
+    let email = params.email.trim().to_lowercase();
+    let domain_suffix = format!("@{}", state.config.domain.to_lowercase());
+    if !email.ends_with(&domain_suffix) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            JsonRes(ErrorResponse {
+                error: "invalid_email",
+                message: "Email must belong to the configured domain",
+            }),
+        ));
+    }
+
+    let key = format!("simple:mail:raw:{}", email);
+    let mut conn = state.redis.clone();
+
+    let data: HashMap<String, String> = conn.hgetall(&key).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            JsonRes(ErrorResponse {
+                error: "internal_error",
+                message: "Redis query failed",
+            }),
+        )
+    })?;
+
+    if data.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            JsonRes(ErrorResponse {
+                error: "raw_not_found",
+                message: "邮件尚未到达或已过期",
+            }),
+        ));
+    }
+
+    Ok(JsonRes(EmailRawResponse {
+        email,
+        raw: data.get("raw").cloned().unwrap_or_default(),
+        received_at: data.get("received_at").cloned().unwrap_or_default(),
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // 主函数
 // ---------------------------------------------------------------------------
@@ -743,6 +896,8 @@ async fn main() -> Result<()> {
         .route("/health", get(health_handler))
         .route("/v1/code", get(get_code_handler))
         .route("/v1/codes", post(get_codes_handler))
+        .route("/v1/email/body", get(get_email_body_handler))
+        .route("/v1/email/raw", get(get_email_raw_handler))
         .with_state(api_state);
 
     let api_listener = TcpListener::bind(config.api_bind).await?;
