@@ -1,15 +1,27 @@
 use anyhow::{Context, Result};
 use axum::{
-    extract::Query,
-    http::StatusCode,
-    response::Json as JsonRes,
+    body::Body,
+    extract::{Query, State},
+    http::{Request, StatusCode},
+    middleware::{self, Next},
+    response::{Json as JsonRes, Response},
     routing::{get, post},
     Router,
 };
 use chrono::Utc;
-use mailparse::{parse_mail, MailHeaderMap};
+use mailparse::parse_mail;
 use redis::AsyncCommands;
 use regex::Regex;
+use rmcp::{
+    handler::server::{router::tool::ToolRouter, wrapper::Parameters},
+    model::{Implementation, ServerCapabilities, ServerInfo},
+    tool, tool_handler, tool_router,
+    transport::streamable_http_server::{
+        session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+    },
+    Json, ServerHandler,
+};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
@@ -323,33 +335,43 @@ impl SmtpSession {
 // 邮件解析工具
 // ---------------------------------------------------------------------------
 fn extract_body(parsed: &mailparse::ParsedMail) -> String {
-    let mut texts = Vec::new();
+    let mut plain_texts = Vec::new();
+    let mut html_texts = Vec::new();
+    collect_body_parts(parsed, &mut plain_texts, &mut html_texts);
 
-    if parsed.subparts.is_empty() {
-        if let Ok(body) = parsed.get_body() {
-            texts.push(body);
-        }
+    if plain_texts.is_empty() {
+        html_texts.join("\n")
     } else {
-        for part in &parsed.subparts {
-            let ctype = part
-                .headers
-                .get_first_value("Content-Type")
-                .unwrap_or_default()
-                .to_lowercase();
+        plain_texts.join("\n")
+    }
+}
 
-            if ctype.starts_with("text/plain") {
-                if let Ok(body) = part.get_body() {
-                    texts.push(body);
-                }
-            } else if ctype.starts_with("text/html") && texts.is_empty() {
-                if let Ok(html) = part.get_body() {
-                    texts.push(strip_html(&html));
-                }
+fn collect_body_parts(
+    parsed: &mailparse::ParsedMail,
+    plain_texts: &mut Vec<String>,
+    html_texts: &mut Vec<String>,
+) {
+    let ctype = parsed.ctype.mimetype.to_lowercase();
+    if parsed.subparts.is_empty() {
+        if ctype == "text/plain" {
+            if let Ok(body) = parsed.get_body() {
+                plain_texts.push(body);
+            }
+        } else if ctype == "text/html" {
+            if let Ok(html) = parsed.get_body() {
+                html_texts.push(strip_html(&html));
+            }
+        } else if ctype.is_empty() {
+            if let Ok(body) = parsed.get_body() {
+                plain_texts.push(body);
             }
         }
+        return;
     }
 
-    texts.join("\n")
+    for part in &parsed.subparts {
+        collect_body_parts(part, plain_texts, html_texts);
+    }
 }
 
 fn strip_html(html: &str) -> String {
@@ -410,7 +432,7 @@ struct ApiState {
     stats: Arc<Stats>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct CodeResponse {
     email: String,
     code: String,
@@ -424,12 +446,12 @@ struct ErrorResponse {
     message: &'static str,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, JsonSchema)]
 struct CodeQuery {
     email: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
@@ -439,7 +461,7 @@ struct HealthResponse {
     codes_missed: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, JsonSchema)]
 struct BatchCodeRequest {
     emails: Vec<String>,
     wait_mode: String,
@@ -447,32 +469,68 @@ struct BatchCodeRequest {
     timeout_seconds: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct SingleCodeResult {
     code: String,
     received_at: String,
     ttl_seconds: i64,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct BatchCodeResponse {
     codes: HashMap<String, SingleCodeResult>,
     pending: Vec<String>,
     timed_out: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct EmailBodyResponse {
     email: String,
     body: String,
     received_at: String,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, JsonSchema)]
 struct EmailRawResponse {
     email: String,
     raw: String,
     received_at: String,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct McpToolDefinition {
+    name: String,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct McpGenerateEmailRequest {
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+#[derive(Clone, Serialize, JsonSchema)]
+struct McpGenerateEmailResponse {
+    email: String,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct McpCodeRequest {
+    email: String,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    exclude_code: Option<String>,
+}
+
+#[derive(Clone, Deserialize, JsonSchema)]
+struct McpCodesRequest {
+    emails: Vec<String>,
+    wait_mode: String,
+    #[serde(default)]
+    timeout_seconds: Option<u64>,
+    #[serde(default)]
+    exclude_codes: HashMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -596,6 +654,359 @@ fn should_return(wait_mode: &str, found: usize, total: usize) -> bool {
     }
 }
 
+#[cfg(test)]
+fn mcp_tool_definitions() -> Vec<McpToolDefinition> {
+    [
+        "generate_email",
+        "get_code",
+        "get_codes",
+        "get_email_body",
+        "get_email_raw",
+        "health",
+    ]
+    .into_iter()
+    .map(|name| McpToolDefinition {
+        name: name.to_string(),
+    })
+    .collect()
+}
+
+fn normalized_batch_parts(
+    emails: &[String],
+    wait_mode: &str,
+    timeout_seconds: Option<u64>,
+) -> (Vec<String>, String, u64) {
+    let mut seen = std::collections::HashSet::new();
+    let emails = emails
+        .iter()
+        .map(|email| email.trim().to_lowercase())
+        .filter(|email| seen.insert(email.clone()))
+        .collect();
+    (
+        emails,
+        wait_mode.trim().to_lowercase(),
+        timeout_seconds.unwrap_or(10).min(60),
+    )
+}
+
+fn validate_mcp_codes_request(
+    request: &McpCodesRequest,
+    domain: &str,
+) -> Result<(), (&'static str, &'static str)> {
+    let (emails, wait_mode, timeout_seconds) =
+        normalized_batch_parts(&request.emails, &request.wait_mode, request.timeout_seconds);
+    let emails_ref: Vec<&str> = emails.iter().map(|email| email.as_str()).collect();
+    validate_batch_request(&emails_ref, &wait_mode, timeout_seconds, domain)
+}
+
+fn mcp_visible_codes(
+    codes: HashMap<String, SingleCodeResult>,
+    exclude_codes: &HashMap<String, String>,
+) -> HashMap<String, SingleCodeResult> {
+    let excludes: HashMap<String, String> = exclude_codes
+        .iter()
+        .map(|(email, code)| (email.trim().to_lowercase(), code.clone()))
+        .collect();
+    codes
+        .into_iter()
+        .filter(|(email, result)| {
+            excludes
+                .get(&email.trim().to_lowercase())
+                .map(|code| code != &result.code)
+                .unwrap_or(true)
+        })
+        .collect()
+}
+
+fn is_valid_bearer(auth: &str, api_token: &str) -> bool {
+    auth == format!("Bearer {}", api_token)
+}
+
+async fn load_batch_codes(
+    state: &ApiState,
+    emails: Vec<String>,
+    wait_mode: String,
+    timeout_seconds: u64,
+    exclude_codes: &HashMap<String, String>,
+) -> Result<BatchCodeResponse, String> {
+    let mut conn = state.redis.clone();
+    let deadline = if wait_mode == "none" {
+        tokio::time::Instant::now()
+    } else {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds)
+    };
+    let mut codes: HashMap<String, SingleCodeResult> = HashMap::new();
+    let mut timed_out = false;
+
+    loop {
+        for email in &emails {
+            if codes.contains_key(email) {
+                continue;
+            }
+            let key = format!("simple:mail:code:{}", email);
+            let data: HashMap<String, String> = conn
+                .hgetall(&key)
+                .await
+                .map_err(|_| "Redis query failed".to_string())?;
+            if !data.is_empty() {
+                let ttl: i64 = conn.ttl(&key).await.unwrap_or(-1);
+                let result = SingleCodeResult {
+                    code: data.get("code").cloned().unwrap_or_default(),
+                    received_at: data.get("received_at").cloned().unwrap_or_default(),
+                    ttl_seconds: ttl,
+                };
+                let mut single = HashMap::new();
+                single.insert(email.clone(), result);
+                if let Some((visible_email, visible_result)) =
+                    mcp_visible_codes(single, exclude_codes).into_iter().next()
+                {
+                    codes.insert(visible_email, visible_result);
+                }
+            }
+        }
+
+        if should_return(&wait_mode, codes.len(), emails.len()) {
+            break;
+        }
+
+        if tokio::time::Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+
+    let pending = emails
+        .into_iter()
+        .filter(|email| !codes.contains_key(email))
+        .collect();
+
+    Ok(BatchCodeResponse {
+        codes,
+        pending,
+        timed_out,
+    })
+}
+
+async fn mcp_auth_middleware(
+    State(api_token): State<String>,
+    req: Request<Body>,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let auth = req
+        .headers()
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if !is_valid_bearer(auth, &api_token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    Ok(next.run(req).await)
+}
+
+fn mcp_allowed_hosts(domain: &str) -> Vec<String> {
+    vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+        "127.0.0.1:8080".to_string(),
+        domain.to_string(),
+        format!("{domain}:443"),
+    ]
+}
+
+#[derive(Clone)]
+struct MailTools {
+    state: Arc<ApiState>,
+    tool_router: ToolRouter<Self>,
+}
+
+#[tool_router(router = tool_router)]
+impl MailTools {
+    fn new(state: Arc<ApiState>) -> Self {
+        Self {
+            state,
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        name = "generate_email",
+        description = "Generate a disposable catch-all mailbox address"
+    )]
+    async fn generate_email(
+        &self,
+        params: Parameters<McpGenerateEmailRequest>,
+    ) -> Result<Json<McpGenerateEmailResponse>, String> {
+        let prefix = params
+            .0
+            .prefix
+            .unwrap_or_else(|| "test".to_string())
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '_' || *ch == '-')
+            .collect::<String>();
+        let prefix = if prefix.trim().is_empty() {
+            "test".to_string()
+        } else {
+            prefix
+        };
+        let suffix = uuid::Uuid::new_v4().to_string().replace('-', "");
+        Ok(Json(McpGenerateEmailResponse {
+            email: format!("{}_{}@{}", prefix, &suffix[..12], self.state.config.domain),
+        }))
+    }
+
+    #[tool(
+        name = "get_code",
+        description = "Poll one mailbox for a verification code"
+    )]
+    async fn get_code(
+        &self,
+        params: Parameters<McpCodeRequest>,
+    ) -> Result<Json<CodeResponse>, String> {
+        let email = params.0.email.trim().to_lowercase();
+        let mut exclude_codes = HashMap::new();
+        if let Some(code) = params.0.exclude_code {
+            exclude_codes.insert(email.clone(), code);
+        }
+        let request = McpCodesRequest {
+            emails: vec![email.clone()],
+            wait_mode: "any".to_string(),
+            timeout_seconds: params.0.timeout_seconds.or(Some(30)),
+            exclude_codes,
+        };
+        validate_mcp_codes_request(&request, &self.state.config.domain)
+            .map_err(|(_, message)| message.to_string())?;
+        let (emails, wait_mode, timeout_seconds) =
+            normalized_batch_parts(&request.emails, &request.wait_mode, request.timeout_seconds);
+        let response = load_batch_codes(
+            &self.state,
+            emails,
+            wait_mode,
+            timeout_seconds,
+            &request.exclude_codes,
+        )
+        .await?;
+        let result = response
+            .codes
+            .get(&email)
+            .ok_or_else(|| "code not found".to_string())?;
+        Ok(Json(CodeResponse {
+            email,
+            code: result.code.clone(),
+            received_at: result.received_at.clone(),
+            ttl_seconds: result.ttl_seconds,
+        }))
+    }
+
+    #[tool(
+        name = "get_codes",
+        description = "Poll multiple mailboxes for verification codes"
+    )]
+    async fn get_codes(
+        &self,
+        params: Parameters<McpCodesRequest>,
+    ) -> Result<Json<BatchCodeResponse>, String> {
+        let request = params.0;
+        validate_mcp_codes_request(&request, &self.state.config.domain)
+            .map_err(|(_, message)| message.to_string())?;
+        let (emails, wait_mode, timeout_seconds) =
+            normalized_batch_parts(&request.emails, &request.wait_mode, request.timeout_seconds);
+        load_batch_codes(
+            &self.state,
+            emails,
+            wait_mode,
+            timeout_seconds,
+            &request.exclude_codes,
+        )
+        .await
+        .map(Json)
+    }
+
+    #[tool(
+        name = "get_email_body",
+        description = "Read the latest plain text email body"
+    )]
+    async fn get_email_body(
+        &self,
+        params: Parameters<CodeQuery>,
+    ) -> Result<Json<EmailBodyResponse>, String> {
+        let email = params.0.email.trim().to_lowercase();
+        let domain_suffix = format!("@{}", self.state.config.domain.to_lowercase());
+        if !email.ends_with(&domain_suffix) {
+            return Err("Email must belong to the configured domain".to_string());
+        }
+        let key = format!("simple:mail:body:{}", email);
+        let mut conn = self.state.redis.clone();
+        let data: HashMap<String, String> = conn
+            .hgetall(&key)
+            .await
+            .map_err(|_| "Redis query failed".to_string())?;
+        if data.is_empty() {
+            return Err("email body not found".to_string());
+        }
+        Ok(Json(EmailBodyResponse {
+            email,
+            body: data.get("body").cloned().unwrap_or_default(),
+            received_at: data.get("received_at").cloned().unwrap_or_default(),
+        }))
+    }
+
+    #[tool(name = "get_email_raw", description = "Read the latest raw email")]
+    async fn get_email_raw(
+        &self,
+        params: Parameters<CodeQuery>,
+    ) -> Result<Json<EmailRawResponse>, String> {
+        let email = params.0.email.trim().to_lowercase();
+        let domain_suffix = format!("@{}", self.state.config.domain.to_lowercase());
+        if !email.ends_with(&domain_suffix) {
+            return Err("Email must belong to the configured domain".to_string());
+        }
+        let key = format!("simple:mail:raw:{}", email);
+        let mut conn = self.state.redis.clone();
+        let data: HashMap<String, String> = conn
+            .hgetall(&key)
+            .await
+            .map_err(|_| "Redis query failed".to_string())?;
+        if data.is_empty() {
+            return Err("raw email not found".to_string());
+        }
+        Ok(Json(EmailRawResponse {
+            email,
+            raw: data.get("raw").cloned().unwrap_or_default(),
+            received_at: data.get("received_at").cloned().unwrap_or_default(),
+        }))
+    }
+
+    #[tool(
+        name = "health",
+        description = "Read mail receiver health and counters"
+    )]
+    async fn health(&self) -> Json<HealthResponse> {
+        Json(HealthResponse {
+            status: "ok",
+            version: env!("CARGO_PKG_VERSION"),
+            smtp_sessions: self.state.stats.sessions_accepted.load(Ordering::Relaxed),
+            emails_received: self.state.stats.emails_received.load(Ordering::Relaxed),
+            codes_extracted: self.state.stats.codes_extracted.load(Ordering::Relaxed),
+            codes_missed: self.state.stats.codes_missed.load(Ordering::Relaxed),
+        })
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for MailTools {
+    fn get_info(&self) -> ServerInfo {
+        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new(
+                "simple-mail-server",
+                env!("CARGO_PKG_VERSION"),
+            ))
+            .with_instructions("Use Bearer auth and disposable mail.example.test addresses")
+    }
+}
+
 async fn get_codes_handler(
     axum::extract::State(state): axum::extract::State<Arc<ApiState>>,
     auth_header: axum::http::HeaderMap,
@@ -615,16 +1026,8 @@ async fn get_codes_handler(
         ));
     }
 
-    let wait_mode = request.wait_mode.trim().to_lowercase();
-    let timeout_seconds = request.timeout_seconds.unwrap_or(10).min(60);
-
-    let mut seen = std::collections::HashSet::new();
-    let emails: Vec<String> = request
-        .emails
-        .iter()
-        .map(|e| e.trim().to_lowercase())
-        .filter(|e| seen.insert(e.clone()))
-        .collect();
+    let (emails, wait_mode, timeout_seconds) =
+        normalized_batch_parts(&request.emails, &request.wait_mode, request.timeout_seconds);
     let emails_ref: Vec<&str> = emails.iter().map(|e| e.as_str()).collect();
 
     if let Err((error, message)) = validate_batch_request(
@@ -639,58 +1042,19 @@ async fn get_codes_handler(
         ));
     }
 
-    let mut conn = state.redis.clone();
-    let deadline = if wait_mode == "none" {
-        tokio::time::Instant::now()
-    } else {
-        tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_seconds)
-    };
-
-    let mut codes: HashMap<String, SingleCodeResult> = HashMap::new();
-    let mut timed_out = false;
-
-    loop {
-        for email in &emails {
-            if codes.contains_key(email) {
-                continue;
-            }
-            let key = format!("simple:mail:code:{}", email);
-            let data: HashMap<String, String> = conn.hgetall(&key).await.unwrap_or_default();
-            if !data.is_empty() {
-                let ttl: i64 = conn.ttl(&key).await.unwrap_or(-1);
-                codes.insert(
-                    email.clone(),
-                    SingleCodeResult {
-                        code: data.get("code").cloned().unwrap_or_default(),
-                        received_at: data.get("received_at").cloned().unwrap_or_default(),
-                        ttl_seconds: ttl,
-                    },
-                );
-            }
-        }
-
-        if should_return(&wait_mode, codes.len(), emails.len()) {
-            break;
-        }
-
-        if tokio::time::Instant::now() >= deadline {
-            timed_out = true;
-            break;
-        }
-
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-    }
-
-    let pending: Vec<String> = emails
-        .into_iter()
-        .filter(|e| !codes.contains_key(e))
-        .collect();
-
-    Ok(JsonRes(BatchCodeResponse {
-        codes,
-        pending,
-        timed_out,
-    }))
+    let empty_excludes = HashMap::new();
+    load_batch_codes(&state, emails, wait_mode, timeout_seconds, &empty_excludes)
+        .await
+        .map(JsonRes)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                JsonRes(ErrorResponse {
+                    error: "internal_error",
+                    message: "Redis query failed",
+                }),
+            )
+        })
 }
 
 async fn get_email_body_handler(
@@ -892,12 +1256,30 @@ async fn main() -> Result<()> {
         stats: stats.clone(),
     });
 
+    let mcp_state = api_state.clone();
+    let mcp_service = StreamableHttpService::new(
+        move || Ok(MailTools::new(mcp_state.clone())),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default()
+            .with_stateful_mode(false)
+            .with_json_response(true)
+            .with_allowed_hosts(mcp_allowed_hosts(&config.domain)),
+    );
+    let mcp_router =
+        Router::new()
+            .nest_service("/", mcp_service)
+            .route_layer(middleware::from_fn_with_state(
+                config.api_token.clone(),
+                mcp_auth_middleware,
+            ));
+
     let app = Router::new()
         .route("/health", get(health_handler))
         .route("/v1/code", get(get_code_handler))
         .route("/v1/codes", post(get_codes_handler))
         .route("/v1/email/body", get(get_email_body_handler))
         .route("/v1/email/raw", get(get_email_raw_handler))
+        .nest("/mcp", mcp_router)
         .with_state(api_state);
 
     let api_listener = TcpListener::bind(config.api_bind).await?;
@@ -1012,6 +1394,41 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_body_nested_multipart_related() {
+        let raw = concat!(
+            "From: noreply@example.test\r\n",
+            "To: test@mail.example.test\r\n",
+            "Subject: Verification-Code\r\n",
+            "Content-Type: multipart/related; boundary=outer\r\n",
+            "\r\n",
+            "--outer\r\n",
+            "Content-Type: multipart/alternative; boundary=inner\r\n",
+            "\r\n",
+            "--inner\r\n",
+            "Content-Transfer-Encoding: quoted-printable\r\n",
+            "Content-Type: text/plain; charset=UTF-8\r\n",
+            "\r\n",
+            "Your verification code\r\n",
+            "\r\n",
+            "  123456\r\n",
+            "\r\n",
+            "Valid for 5 minutes.\r\n",
+            "--inner\r\n",
+            "Content-Type: text/html; charset=UTF-8\r\n",
+            "\r\n",
+            "<p>Your verification code</p><p>123456</p>\r\n",
+            "--inner--\r\n",
+            "--outer--\r\n",
+        );
+        let parsed = parse_mail(raw.as_bytes()).unwrap();
+        let body = extract_body(&parsed);
+        let patterns = vec![Regex::new(r"\b\d{6}\b").unwrap()];
+
+        assert!(body.contains("Your verification code"));
+        assert_eq!(extract_code(&body, &patterns), Some("123456".to_string()));
+    }
+
+    #[test]
     fn test_is_domain_match() {
         assert!(is_domain_match("user@box.test", "box.test"));
         assert!(!is_domain_match("user@away.test", "box.test"));
@@ -1105,5 +1522,78 @@ mod tests {
         )
         .unwrap();
         assert_eq!(req.timeout_seconds, Some(25));
+    }
+
+    #[test]
+    fn test_mcp_tool_names_are_stable() {
+        let tools = mcp_tool_definitions();
+        let names: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "generate_email",
+                "get_code",
+                "get_codes",
+                "get_email_body",
+                "get_email_raw",
+                "health"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_mcp_codes_request_validation_reuses_http_contract() {
+        let request = McpCodesRequest {
+            emails: vec!["a@away.test".to_string()],
+            wait_mode: "any".to_string(),
+            timeout_seconds: Some(30),
+            exclude_codes: HashMap::new(),
+        };
+        assert_eq!(
+            validate_mcp_codes_request(&request, "mail.example.test"),
+            Err((
+                "invalid_email",
+                "Email must belong to the configured domain"
+            ))
+        );
+    }
+
+    #[test]
+    fn test_mcp_bearer_auth_requires_exact_token() {
+        assert!(is_valid_bearer("Bearer abc123", "abc123"));
+        assert!(!is_valid_bearer("", "abc123"));
+        assert!(!is_valid_bearer("Bearer wrong", "abc123"));
+        assert!(!is_valid_bearer("abc123", "abc123"));
+    }
+
+    #[test]
+    fn test_mcp_visible_codes_excludes_previous_code() {
+        let mut codes = HashMap::new();
+        codes.insert(
+            "test_one@mail.example.test".to_string(),
+            SingleCodeResult {
+                code: "111111".to_string(),
+                received_at: "2026-07-15T06:00:00Z".to_string(),
+                ttl_seconds: 280,
+            },
+        );
+        codes.insert(
+            "test_two@mail.example.test".to_string(),
+            SingleCodeResult {
+                code: "222222".to_string(),
+                received_at: "2026-07-15T06:00:01Z".to_string(),
+                ttl_seconds: 281,
+            },
+        );
+        let mut exclude_codes = HashMap::new();
+        exclude_codes.insert(
+            "test_one@mail.example.test".to_string(),
+            "111111".to_string(),
+        );
+
+        let visible = mcp_visible_codes(codes, &exclude_codes);
+
+        assert!(!visible.contains_key("test_one@mail.example.test"));
+        assert!(visible.contains_key("test_two@mail.example.test"));
     }
 }
