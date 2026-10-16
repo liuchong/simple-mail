@@ -30,9 +30,13 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, info, warn};
+
+mod archive;
+mod inbox;
+mod mail_view;
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -44,6 +48,7 @@ struct Config {
     api_token: String,
     code_ttl: usize,
     archive_ttl: usize,
+    archive_max_messages: usize,
     smtp_bind: SocketAddr,
     api_bind: SocketAddr,
 }
@@ -65,8 +70,17 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(86400),
-            smtp_bind: "0.0.0.0:25".parse()?,
-            api_bind: "127.0.0.1:8080".parse()?,
+            archive_max_messages: env::var("ARCHIVE_MAX_MESSAGES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(50)
+                .max(1),
+            smtp_bind: env::var("SMTP_BIND")
+                .unwrap_or_else(|_| "0.0.0.0:25".into())
+                .parse()?,
+            api_bind: env::var("API_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:8080".into())
+                .parse()?,
         })
     }
 }
@@ -230,60 +244,65 @@ impl SmtpSession {
         &self,
         reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
     ) -> Result<Vec<u8>> {
-        let mut data = Vec::new();
-        let mut line = String::new();
-
-        loop {
-            line.clear();
-            let n = reader.read_line(&mut line).await?;
-            if n == 0 {
-                anyhow::bail!("Connection closed during DATA");
-            }
-            if line == ".\r\n" {
-                break;
-            }
-            // 去掉行首的 dot-stuffing
-            if line.starts_with("..") {
-                data.extend_from_slice(&line.as_bytes()[1..]);
-            } else {
-                data.extend_from_slice(line.as_bytes());
-            }
-        }
-
-        Ok(data)
+        read_smtp_data(reader).await
     }
 
     async fn process_data(&self, data: &[u8]) -> Result<()> {
-        let to_addr = self.rcpt_to.first().cloned().unwrap_or_default();
+        let recipients = archive::canonical_recipients(&self.rcpt_to);
+        let primary = recipients.first().cloned().unwrap_or_default();
         self.stats.incr_emails();
 
-        // 解析邮件
         let parsed = parse_mail(data).context("Failed to parse mail")?;
-
-        // 提取正文
         let body = extract_body(&parsed);
-
-        // 提取验证码
         let code = extract_code(&body, &self.code_patterns);
 
         if let Some(ref code) = code {
             let start = code.len().saturating_sub(2);
             info!(
-                to = %to_addr,
+                to = %primary,
                 code_last2 = &code[start..],
                 "Code extracted"
             );
             self.stats.incr_codes();
-            self.store_code(&to_addr, code).await?;
+            self.store_code(&primary, code).await?;
         } else {
-            info!(to = %to_addr, "No code found, email discarded");
+            info!(to = %primary, "No verification code in message");
             self.stats.incr_missed();
         }
 
-        // 存档正文和原始邮件
-        self.store_body(&to_addr, &body).await?;
-        self.archive_email(&to_addr, data).await?;
+        self.store_body(&primary, &body).await?;
+        self.archive_email(&primary, data).await?;
 
+        let document = mail_view::inspect_parsed(&parsed);
+        let id = uuid::Uuid::new_v4().to_string();
+        let received_at = Utc::now().to_rfc3339();
+        let meta = archive::MessageMeta::from_document(
+            id.clone(),
+            received_at,
+            data.len() as u64,
+            self.mail_from.clone().unwrap_or_default(),
+            recipients.clone(),
+            self.peer.to_string(),
+            &document,
+        );
+        let mut conn = self.redis.clone();
+        archive::record_message(
+            &mut conn,
+            self.config.archive_ttl as i64,
+            self.config.archive_max_messages as isize,
+            &id,
+            data,
+            &meta,
+            &recipients,
+        )
+        .await?;
+        info!(
+            id = %id,
+            to = %primary,
+            bytes = data.len(),
+            recipients = recipients.len(),
+            "Message archived"
+        );
         Ok(())
     }
 
@@ -331,9 +350,30 @@ impl SmtpSession {
     }
 }
 
-// ---------------------------------------------------------------------------
-// 邮件解析工具
-// ---------------------------------------------------------------------------
+async fn read_smtp_data<R>(reader: &mut R) -> Result<Vec<u8>>
+where
+    R: AsyncBufRead + Unpin,
+{
+    let mut data = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = reader.read_until(b'\n', &mut line).await?;
+        if n == 0 || !line.ends_with(b"\n") {
+            anyhow::bail!("Connection closed during DATA");
+        }
+        if line == b".\r\n" {
+            break;
+        }
+        if line.starts_with(b"..") {
+            data.extend_from_slice(&line[1..]);
+        } else {
+            data.extend_from_slice(&line);
+        }
+    }
+    Ok(data)
+}
+
 fn extract_body(parsed: &mailparse::ParsedMail) -> String {
     let mut plain_texts = Vec::new();
     let mut html_texts = Vec::new();
@@ -1274,6 +1314,7 @@ async fn main() -> Result<()> {
             ));
 
     let app = Router::new()
+        .merge(inbox::routes())
         .route("/health", get(health_handler))
         .route("/v1/code", get(get_code_handler))
         .route("/v1/codes", post(get_codes_handler))
@@ -1307,6 +1348,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
     #[test]
     fn test_split_command() {
@@ -1595,5 +1637,225 @@ mod tests {
 
         assert!(!visible.contains_key("test_one@mail.example.test"));
         assert!(visible.contains_key("test_two@mail.example.test"));
+    }
+
+    fn test_config(max_messages: usize) -> Config {
+        Config {
+            domain: "box.test".into(),
+            redis_url: "redis://127.0.0.1:6379/15".into(),
+            api_token: "test-token".into(),
+            code_ttl: 300,
+            archive_ttl: 120,
+            archive_max_messages: max_messages,
+            smtp_bind: "127.0.0.1:0".parse().unwrap(),
+            api_bind: "127.0.0.1:0".parse().unwrap(),
+        }
+    }
+
+    async fn test_redis() -> redis::aio::MultiplexedConnection {
+        let client = redis::Client::open("redis://127.0.0.1:6379/15").unwrap();
+        client.get_multiplexed_tokio_connection().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn read_smtp_data_keeps_binary_and_unstuffs_dots() {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"Subject: t\r\n\r\n");
+        payload.extend_from_slice(&[0xff, 0x00]);
+        payload.extend_from_slice(b"\r\n..line\r\n.\r\nAFTER\r\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(payload));
+        let data = read_smtp_data(&mut reader).await.unwrap();
+        assert!(data.windows(2).any(|window| window == [0xff, 0x00]));
+        assert!(data.windows(7).any(|window| window == b".line\r\n"));
+        assert!(!data.windows(5).any(|window| window == b"AFTER"));
+    }
+
+    #[tokio::test]
+    async fn process_data_archives_every_recipient_and_keeps_legacy_primary() {
+        let conn = test_redis().await;
+        let primary = format!("one-{}@box.test", uuid::Uuid::new_v4().simple());
+        let secondary = format!("two-{}@box.test", uuid::Uuid::new_v4().simple());
+        let mut raw = format!(
+            "From: Sender <sender@example.com>\r\nTo: {primary}\r\nSubject: Hello\r\nContent-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain; charset=iso-8859-1\r\n\r\ncode 123456 "
+        )
+        .into_bytes();
+        raw.push(0xe9);
+        raw.extend_from_slice(b"\r\n--mix\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"notes.txt\"\r\nContent-Transfer-Encoding: base64\r\n\r\naGVsbG8=\r\n--mix--\r\n");
+        let session = SmtpSession {
+            peer: "203.0.113.8:2525".parse().unwrap(),
+            mail_from: Some("sender@example.com".into()),
+            rcpt_to: vec![primary.clone(), secondary.clone(), primary.clone()],
+            config: test_config(50),
+            redis: conn.clone(),
+            code_patterns: Arc::new(vec![Regex::new(r"\b\d{6}\b").unwrap()]),
+            stats: Arc::new(Stats::default()),
+        };
+        session.process_data(&raw).await.unwrap();
+
+        let mut conn = conn;
+        let primary_messages = archive::list_messages(&mut conn, &primary, 50)
+            .await
+            .unwrap();
+        let secondary_messages = archive::list_messages(&mut conn, &secondary, 50)
+            .await
+            .unwrap();
+        assert_eq!(primary_messages.len(), 1);
+        assert_eq!(secondary_messages.len(), 1);
+        assert_eq!(primary_messages[0].id, secondary_messages[0].id);
+        assert_eq!(primary_messages[0].subject, "Hello");
+        assert!(primary_messages[0].has_attachment);
+        assert_eq!(primary_messages[0].peer, "203.0.113.8:2525");
+        assert_eq!(
+            primary_messages[0].rcpt_to,
+            vec![primary.clone(), secondary.clone()]
+        );
+
+        let primary_raw: HashMap<String, String> = conn
+            .hgetall(format!("simple:mail:raw:{primary}"))
+            .await
+            .unwrap();
+        let secondary_raw: HashMap<String, String> = conn
+            .hgetall(format!("simple:mail:raw:{secondary}"))
+            .await
+            .unwrap();
+        assert!(!primary_raw.is_empty());
+        assert!(secondary_raw.is_empty());
+        let primary_code: HashMap<String, String> = conn
+            .hgetall(format!("simple:mail:code:{primary}"))
+            .await
+            .unwrap();
+        let secondary_code: HashMap<String, String> = conn
+            .hgetall(format!("simple:mail:code:{secondary}"))
+            .await
+            .unwrap();
+        assert_eq!(primary_code.get("code").map(String::as_str), Some("123456"));
+        assert!(secondary_code.is_empty());
+
+        let stored = archive::load_raw(&mut conn, &primary_messages[0].id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored, raw);
+
+        let state = Arc::new(ApiState {
+            config: test_config(50),
+            redis: conn,
+            stats: Arc::new(Stats::default()),
+        });
+        let app = Router::new().merge(inbox::routes()).with_state(state);
+        let id = &primary_messages[0].id;
+
+        let denied = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/inbox?email={primary}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+
+        let foreign = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/inbox?email=person@other.test&id={id}"))
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
+
+        let message = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/email/message?email={primary}&id={id}"))
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(message.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(message.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["message"]["plain"], "code 123456 \u{e9}\r\n");
+        assert_eq!(json["envelope"]["mail_from"], "sender@example.com");
+        assert_eq!(json["envelope"]["rcpt_to"][1], secondary);
+
+        let part = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/email/part?email={secondary}&id={id}&path=1"))
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(part.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(part.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello");
+
+        let missing = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!(
+                        "/v1/email/message?email={primary}&id={}",
+                        uuid::Uuid::nil()
+                    ))
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn mailbox_retains_only_the_newest_messages() {
+        let mut conn = test_redis().await;
+        let email = format!("trim-{}@box.test", uuid::Uuid::new_v4().simple());
+        for index in 0..3 {
+            let raw = format!("Subject: {index}\r\n\r\nbody {index}\r\n");
+            let document = mail_view::inspect(raw.as_bytes()).unwrap();
+            let id = uuid::Uuid::new_v4().to_string();
+            let meta = archive::MessageMeta::from_document(
+                id.clone(),
+                "2026-10-16T00:00:00+00:00".into(),
+                raw.len() as u64,
+                "sender@example.com".into(),
+                vec![email.clone()],
+                "127.0.0.1:1".into(),
+                &document,
+            );
+            archive::record_message(
+                &mut conn,
+                120,
+                2,
+                &id,
+                raw.as_bytes(),
+                &meta,
+                std::slice::from_ref(&email),
+            )
+            .await
+            .unwrap();
+        }
+        let messages = archive::list_messages(&mut conn, &email, 2).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].subject, "2");
+        assert_eq!(messages[1].subject, "1");
     }
 }

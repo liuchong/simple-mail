@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>邮件</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div id="gate" class="gate">
+    <form id="gate-form" class="gate-card">
+      <p class="eyebrow">Simple Mail</p>
+      <h1>阅读收到的邮件</h1>
+      <p class="lede">按收件地址打开归档。访问令牌只保存在这次浏览器会话中。</p>
+      <label for="gate-email">收件地址</label>
+      <input id="gate-email" name="email" autocomplete="off" spellcheck="false" required>
+      <label for="gate-token">访问令牌</label>
+      <input id="gate-token" name="token" type="password" autocomplete="current-password" required>
+      <p id="gate-error" class="form-error" role="alert"></p>
+      <button type="submit">打开邮箱</button>
+    </form>
+  </div>
+  <div id="shell" class="shell" hidden>
+    <header class="topbar">
+      <button type="button" id="back" class="text-button back" hidden>返回</button>
+      <div class="brand">邮件</div>
+      <form id="switch-form" class="switch">
+        <label class="sr" for="mailbox">收件地址</label>
+        <input id="mailbox" spellcheck="false" autocomplete="off">
+      </form>
+      <button type="button" id="refresh" class="text-button">刷新</button>
+      <button type="button" id="lock" class="text-button">更换令牌</button>
+    </header>
+    <div id="workspace" class="workspace">
+      <section class="list-pane" aria-label="邮件列表">
+        <p id="list-meta" class="list-meta"></p>
+        <div id="list" class="list"></div>
+      </section>
+      <section class="reader" aria-label="邮件内容">
+        <div id="reader"></div>
+      </section>
+    </div>
+  </div>
+  <script src="/assets/app.js"></script>
+</body>
+</html>
