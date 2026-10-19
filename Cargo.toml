@@ -21,6 +21,8 @@ regex = "1"
 reqwest = { version = "0.12", features = ["json"], optional = true }
 rmcp = { version = "2.2.0", features = ["server", "macros", "transport-streamable-http-server"] }
 schemars = "1.2.1"
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pemfile = "2"
 
 [features]
 default = []
@@ -31,6 +33,10 @@ name = "simple-mail-server"
 path = "src/main.rs"
 
 [[bin]]
+name = "simple-mail"
+path = "src/cli.rs"
+
+[[bin]]
 name = "test-client"
 path = "src/test_client.rs"
 required-features = ["test-client"]
@@ -39,3 +45,7 @@ required-features = ["test-client"]
 opt-level = 3
 lto = true
 strip = true
+
+[dev-dependencies]
+rcgen = "0.13"
+serde_json = "1"

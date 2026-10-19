@@ -3,15 +3,15 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, Response, StatusCode};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tracing::error;
 use uuid::Uuid;
 
-use crate::archive::{self, MessageMeta};
+use crate::archive::MessageMeta;
 use crate::mail_view::{self, MailDocument};
-use crate::{is_valid_bearer, ApiState, ErrorResponse};
+use crate::{is_valid_bearer, mailbox, ApiState, ErrorResponse};
 
 #[derive(Deserialize)]
 struct EmailQuery {
@@ -22,6 +22,23 @@ struct EmailQuery {
 struct MessageQuery {
     email: String,
     id: String,
+}
+
+#[derive(Deserialize)]
+struct SendRequest {
+    from: String,
+    #[serde(default)]
+    to: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Serialize)]
+struct SendResponse {
+    id: Option<String>,
+    message: String,
 }
 
 #[derive(Deserialize)]
@@ -67,6 +84,8 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/v1/email/message", get(message_handler))
         .route("/v1/email/source", get(source_handler))
         .route("/v1/email/part", get(part_handler))
+        .route("/v1/email/send", post(send_handler))
+        .route("/v1/email/flag", post(flag_handler))
 }
 
 async fn page() -> Response<Body> {
@@ -107,6 +126,112 @@ fn asset(content_type: &'static str, cache: &'static str, body: &'static str) ->
         .unwrap_or_else(|_| Response::new(Body::from(body)))
 }
 
+async fn send_handler(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<SendRequest>,
+) -> Result<Json<SendResponse>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&headers, &state.config.api_token)?;
+    let from = normalize_email(&body.from, &state.config.domain)?;
+    let to = normalize_recipient(&body.to)?;
+    if body.subject.contains(['\r', '\n', '\0']) || body.text.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid_message",
+                message: "主题或正文包含无法发送的字符",
+            }),
+        ));
+    }
+    let raw = plain_message(&from, &to, &body.subject, &body.text);
+    let delivery = mailbox::Delivery {
+        domain: state.config.domain.clone(),
+        ttl_seconds: state.config.archive_ttl as i64,
+        max_messages: state.config.archive_max_messages as isize,
+        smarthost: state.config.outbound_smarthost,
+        tls: None,
+    };
+    let mut conn = state.redis.clone();
+    let id = mailbox::submit(&mut conn, &delivery, &from, std::slice::from_ref(&to), &raw)
+        .await
+        .map_err(internal)?;
+    Ok(Json(SendResponse {
+        id,
+        message: "已发送".to_string(),
+    }))
+}
+
+#[derive(Deserialize)]
+struct FlagRequest {
+    email: String,
+    id: String,
+    #[serde(default)]
+    flags: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct FlagResponse {
+    id: String,
+    flags: Vec<String>,
+}
+
+async fn flag_handler(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<FlagRequest>,
+) -> Result<Json<FlagResponse>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&headers, &state.config.api_token)?;
+    let email = normalize_email(&body.email, &state.config.domain)?;
+    let id = normalize_id(&body.id)?;
+    let mut conn = state.redis.clone();
+    let flags = mailbox::set_flags(
+        &mut conn,
+        &email,
+        &id,
+        state.config.archive_max_messages as isize,
+        &body.flags,
+    )
+    .await
+    .map_err(map_flag)?;
+    Ok(Json(FlagResponse { id, flags }))
+}
+
+pub(crate) fn plain_message(from: &str, to: &str, subject: &str, text: &str) -> Vec<u8> {
+    let mut raw = format!(
+        "From: <{from}>\r\nTo: <{to}>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+    );
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized.is_empty() {
+        raw.push_str("\r\n");
+    } else {
+        for line in normalized.split('\n') {
+            raw.push_str(line);
+            raw.push_str("\r\n");
+        }
+    }
+    raw.into_bytes()
+}
+
+fn normalize_recipient(value: &str) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+    let value = value.trim();
+    let invalid = value.is_empty()
+        || value.contains([' ', '\r', '\n', '\0', '<', '>'])
+        || value.rsplit_once('@').is_none_or(|(local, domain)| {
+            local.is_empty() || domain.is_empty() || domain.contains('@')
+        });
+    if invalid {
+        Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid_recipient",
+                message: "请填写收件人",
+            }),
+        ))
+    } else {
+        Ok(value.to_lowercase())
+    }
+}
+
 async fn inbox_handler(
     State(state): State<Arc<ApiState>>,
     headers: HeaderMap,
@@ -115,7 +240,7 @@ async fn inbox_handler(
     authorize(&headers, &state.config.api_token)?;
     let email = normalize_email(&query.email, &state.config.domain)?;
     let mut conn = state.redis.clone();
-    let messages = archive::list_messages(
+    let messages = mailbox::list(
         &mut conn,
         &email,
         state.config.archive_max_messages as isize,
@@ -138,13 +263,17 @@ async fn message_handler(
     authorize(&headers, &state.config.api_token)?;
     let email = normalize_email(&query.email, &state.config.domain)?;
     let id = normalize_id(&query.id)?;
-    let meta = load_owned_meta(&state, &email, &id).await?;
     let mut conn = state.redis.clone();
-    let raw = archive::load_raw(&mut conn, &id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)?;
-    let (message, parse_error) = match mail_view::inspect(&raw) {
+    let stored = mailbox::message(
+        &mut conn,
+        &email,
+        &id,
+        state.config.archive_max_messages as isize,
+    )
+    .await
+    .map_err(map_mail)?;
+    let meta = stored.meta;
+    let (message, parse_error) = match mail_view::inspect(&stored.raw) {
         Ok(document) => (Some(document), None),
         Err(err) => {
             error!(id = %id, error = %err, "archived message could not be parsed");
@@ -174,16 +303,19 @@ async fn source_handler(
     authorize(&headers, &state.config.api_token)?;
     let email = normalize_email(&query.email, &state.config.domain)?;
     let id = normalize_id(&query.id)?;
-    let _meta = load_owned_meta(&state, &email, &id).await?;
     let mut conn = state.redis.clone();
-    let raw = archive::load_raw(&mut conn, &id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)?;
+    let stored = mailbox::message(
+        &mut conn,
+        &email,
+        &id,
+        state.config.archive_max_messages as isize,
+    )
+    .await
+    .map_err(map_mail)?;
     bytes_response(
         "message/rfc822",
         "attachment; filename=\"message.eml\"",
-        raw,
+        stored.raw,
     )
 }
 
@@ -195,13 +327,16 @@ async fn part_handler(
     authorize(&headers, &state.config.api_token)?;
     let email = normalize_email(&query.email, &state.config.domain)?;
     let id = normalize_id(&query.id)?;
-    let _meta = load_owned_meta(&state, &email, &id).await?;
     let mut conn = state.redis.clone();
-    let raw = archive::load_raw(&mut conn, &id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)?;
-    let part = mail_view::read_part(&raw, query.path.trim()).map_err(|_| part_not_found())?;
+    let part = mailbox::part(
+        &mut conn,
+        &email,
+        &id,
+        query.path.trim(),
+        state.config.archive_max_messages as isize,
+    )
+    .await
+    .map_err(map_part)?;
     bytes_response(
         &part.content_type,
         &mail_view::content_disposition(part.filename.as_deref()),
@@ -209,27 +344,34 @@ async fn part_handler(
     )
 }
 
-async fn load_owned_meta(
-    state: &ApiState,
-    email: &str,
-    id: &str,
-) -> Result<MessageMeta, (StatusCode, Json<ErrorResponse>)> {
-    let mut conn = state.redis.clone();
-    let owned = archive::message_in_box(
-        &mut conn,
-        email,
-        id,
-        state.config.archive_max_messages as isize,
-    )
-    .await
-    .map_err(internal)?;
-    if !owned {
-        return Err(not_found());
+fn map_flag(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+    if err.to_string().contains("unsupported flag") {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "bad_request",
+                message: "不支持这个标志",
+            }),
+        )
+    } else {
+        map_mail(err)
     }
-    archive::load_meta(&mut conn, id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)
+}
+
+fn map_mail(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+    if err.to_string().contains("not in this mailbox") {
+        not_found()
+    } else {
+        internal(err)
+    }
+}
+
+fn map_part(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+    if err.to_string().contains("part is not in this message") {
+        part_not_found()
+    } else {
+        map_mail(err)
+    }
 }
 
 fn bytes_response(

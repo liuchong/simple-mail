@@ -105,7 +105,7 @@ input {
   padding: 11px 12px;
 }
 
-.gate-card button, .primary {
+.gate-card button, .compose button, .primary {
   margin-top: 18px;
   width: 100%;
   border: 0;
@@ -258,6 +258,40 @@ input {
 }
 
 .reader { background: var(--paper); }
+
+.compose {
+  width: min(640px, calc(100% - 48px));
+  margin: 0 auto;
+  padding: 36px 0 64px;
+}
+
+.compose h1 {
+  margin: 0 0 8px;
+  font-family: var(--serif);
+  font-size: 34px;
+  font-weight: 560;
+  letter-spacing: -0.03em;
+}
+
+.compose textarea {
+  width: 100%;
+  min-height: 220px;
+  border: 1px solid var(--line-strong);
+  background: #fff;
+  border-radius: 10px;
+  padding: 11px 12px;
+  resize: vertical;
+}
+
+#send-status {
+  min-height: 1.2em;
+  margin: 12px 0 0;
+  font-size: 13px;
+}
+
+#send-status.form-error { color: var(--danger); }
+
+#send-status.send-status { color: var(--accent); }
 
 .reading {
   width: min(920px, calc(100% - 48px));

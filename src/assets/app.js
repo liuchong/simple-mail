@@ -13,6 +13,11 @@ const listMeta = document.querySelector("#list-meta");
 const list = document.querySelector("#list");
 const reader = document.querySelector("#reader");
 const back = document.querySelector("#back");
+const sendForm = document.querySelector("#send-form");
+const sendTo = document.querySelector("#send-to");
+const sendSubject = document.querySelector("#send-subject");
+const sendText = document.querySelector("#send-text");
+const sendStatus = document.querySelector("#send-status");
 
 const state = {
   token: sessionStorage.getItem(tokenKey) || "",
@@ -52,6 +57,25 @@ document.querySelector("#switch-form").addEventListener("submit", (event) => {
   });
 });
 
+document.querySelector("#compose").addEventListener("click", () => {
+  state.selectedId = "";
+  state.detail = null;
+  sendStatus.textContent = "";
+  sendStatus.className = "";
+  sendForm.hidden = false;
+  reader.hidden = true;
+  workspace.classList.add("reading-open");
+  render();
+});
+
+sendForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  sendMail().catch((error) => {
+    sendStatus.className = "form-error";
+    sendStatus.textContent = error.message;
+  });
+});
+
 document.querySelector("#refresh").addEventListener("click", () => {
   loadList().catch((error) => {
     state.error = error.message;
@@ -67,6 +91,8 @@ document.querySelector("#lock").addEventListener("click", () => {
 
 back.addEventListener("click", () => {
   workspace.classList.remove("reading-open");
+  sendForm.hidden = true;
+  reader.hidden = false;
 });
 
 document.addEventListener("keydown", (event) => {
@@ -125,7 +151,45 @@ async function loadList() {
   render();
 }
 
+async function sendMail() {
+  sendStatus.className = "";
+  sendStatus.textContent = "";
+  const response = await fetch("/v1/email/send", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${state.token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      from: state.email,
+      to: sendTo.value.trim(),
+      subject: sendSubject.value,
+      text: sendText.value,
+    }),
+  });
+  if (response.status === 401) {
+    showGate("访问令牌无效");
+    throw new Error("访问令牌无效");
+  }
+  if (!response.ok) throw new Error(await errorMessage(response));
+  const data = await response.json();
+  sendTo.value = "";
+  sendSubject.value = "";
+  sendText.value = "";
+  if (data.id) {
+    sendForm.hidden = true;
+    reader.hidden = false;
+    await loadList();
+    await selectMessage(data.id);
+    return;
+  }
+  sendStatus.className = "send-status";
+  sendStatus.textContent = data.message || "";
+}
+
 async function selectMessage(id) {
+  sendForm.hidden = true;
+  reader.hidden = false;
   state.selectedId = id;
   state.tab = "body";
   state.source = "";

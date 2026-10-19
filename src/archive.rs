@@ -5,6 +5,15 @@ use serde::{Deserialize, Serialize};
 use crate::mail_view::MailDocument;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RecipientDsn {
+    pub recipient: String,
+    #[serde(default)]
+    pub notify: Vec<String>,
+    #[serde(default)]
+    pub orcpt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MessageMeta {
     pub id: String,
     pub received_at: String,
@@ -18,6 +27,20 @@ pub struct MessageMeta {
     pub has_attachment: bool,
     pub content_type: String,
     pub preview: String,
+    #[serde(default)]
+    pub envelope_id: Option<String>,
+    #[serde(default)]
+    pub ret: Option<String>,
+    #[serde(default)]
+    pub recipient_dsn: Vec<RecipientDsn>,
+    #[serde(default)]
+    pub require_tls: bool,
+    #[serde(default)]
+    pub flags: Vec<String>,
+    #[serde(default)]
+    pub uid: u32,
+    #[serde(default)]
+    pub mdn_sent: bool,
 }
 
 impl MessageMeta {
@@ -43,6 +66,13 @@ impl MessageMeta {
             has_attachment: !document.attachments.is_empty(),
             content_type: document.content_type.clone(),
             preview: document.preview(),
+            envelope_id: None,
+            ret: None,
+            recipient_dsn: Vec::new(),
+            require_tls: false,
+            flags: Vec::new(),
+            uid: 0,
+            mdn_sent: false,
         }
     }
 }
@@ -83,7 +113,15 @@ pub async fn record_message(
     meta: &MessageMeta,
     recipients: &[String],
 ) -> Result<()> {
-    let meta_json = serde_json::to_string(meta).context("encode message metadata")?;
+    let mut stored = meta.clone();
+    if stored.uid == 0 {
+        let next: i64 = conn
+            .incr("simple:mail:uidnext", 1)
+            .await
+            .context("assign message uid")?;
+        stored.uid = u32::try_from(next.max(0)).unwrap_or(u32::MAX);
+    }
+    let meta_json = serde_json::to_string(&stored).context("encode message metadata")?;
     let end = max_messages.saturating_sub(1);
     let mut pipe = redis::pipe();
     pipe.atomic();
@@ -153,6 +191,202 @@ pub async fn load_raw(
     id: &str,
 ) -> Result<Option<Vec<u8>>> {
     conn.get(message_key(id)).await.context("load raw message")
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub async fn replace_flags(
+    conn: &mut redis::aio::MultiplexedConnection,
+    id: &str,
+    flags: &[String],
+) -> Result<Vec<String>> {
+    let mut meta = load_meta(conn, id)
+        .await?
+        .context("message is not in this mailbox")?;
+    let stored = normalize_flags(flags)?;
+    meta.flags = stored.clone();
+    let json = serde_json::to_string(&meta).context("encode message metadata")?;
+    redis::cmd("SET")
+        .arg(meta_key(id))
+        .arg(json)
+        .arg("KEEPTTL")
+        .query_async::<_, ()>(conn)
+        .await
+        .context("store message flags")?;
+    Ok(stored)
+}
+
+pub async fn claim_mdn(conn: &mut redis::aio::MultiplexedConnection, id: &str) -> Result<bool> {
+    let Some(mut meta) = load_meta(conn, id).await? else {
+        return Ok(false);
+    };
+    if meta.mdn_sent {
+        return Ok(false);
+    }
+    meta.mdn_sent = true;
+    let json = serde_json::to_string(&meta).context("encode message metadata")?;
+    redis::cmd("SET")
+        .arg(meta_key(id))
+        .arg(json)
+        .arg("KEEPTTL")
+        .query_async::<_, ()>(conn)
+        .await
+        .context("store disposition state")?;
+    Ok(true)
+}
+
+pub async fn unlink_message(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+    id: &str,
+) -> Result<()> {
+    let removed: i64 = conn
+        .lrem(box_key(email), 0, id)
+        .await
+        .context("unlink message")?;
+    if removed == 0 {
+        anyhow::bail!("message is not in this mailbox");
+    }
+    Ok(())
+}
+
+pub async fn peek_uid_next(conn: &mut redis::aio::MultiplexedConnection) -> Result<u32> {
+    let current: Option<i64> = conn
+        .get("simple:mail:uidnext")
+        .await
+        .context("read next uid")?;
+    let next = current.unwrap_or(0).saturating_add(1);
+    Ok(u32::try_from(next.max(0)).unwrap_or(u32::MAX))
+}
+
+pub(crate) fn normalize_flags(flags: &[String]) -> Result<Vec<String>> {
+    let mut stored = Vec::new();
+    for flag in flags {
+        let name = canonical_flag(flag)?;
+        if !stored.iter().any(|item| item == &name) {
+            stored.push(name);
+        }
+    }
+    Ok(stored)
+}
+
+fn canonical_flag(flag: &str) -> Result<String> {
+    match flag.trim().to_ascii_lowercase().as_str() {
+        "\\seen" | "seen" => Ok("\\Seen".into()),
+        "\\answered" | "answered" => Ok("\\Answered".into()),
+        "\\flagged" | "flagged" => Ok("\\Flagged".into()),
+        "\\deleted" | "deleted" => Ok("\\Deleted".into()),
+        "\\draft" | "draft" => Ok("\\Draft".into()),
+        _ => anyhow::bail!("unsupported flag"),
+    }
+}
+
+pub async fn save_script(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+    name: &str,
+    script: &str,
+    ttl_seconds: i64,
+) -> Result<()> {
+    let key = sieve_key(email);
+    conn.hset::<_, _, _, ()>(&key, name, script)
+        .await
+        .context("save sieve script")?;
+    conn.expire::<_, ()>(&key, ttl_seconds)
+        .await
+        .context("expire sieve scripts")?;
+    Ok(())
+}
+
+pub async fn script_names(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+) -> Result<Vec<String>> {
+    let names: Vec<String> = conn
+        .hkeys(sieve_key(email))
+        .await
+        .context("list sieve scripts")?;
+    Ok(names)
+}
+
+pub async fn delete_script(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+    name: &str,
+) -> Result<()> {
+    let active = active_script_name(conn, email).await?;
+    if active.as_deref() == Some(name) {
+        anyhow::bail!("script is active");
+    }
+    let removed: i64 = conn
+        .hdel(sieve_key(email), name)
+        .await
+        .context("delete sieve script")?;
+    if removed == 0 {
+        anyhow::bail!("script is missing");
+    }
+    Ok(())
+}
+
+pub async fn set_active_script(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+    name: &str,
+    ttl_seconds: i64,
+) -> Result<()> {
+    let key = active_key(email);
+    if name.is_empty() {
+        conn.del::<_, ()>(&key)
+            .await
+            .context("clear active sieve script")?;
+        return Ok(());
+    }
+    let stored: Option<String> = conn
+        .hget(sieve_key(email), name)
+        .await
+        .context("read sieve script")?;
+    if stored.is_none() {
+        anyhow::bail!("script is missing");
+    }
+    conn.set::<_, _, ()>(&key, name)
+        .await
+        .context("set active sieve script")?;
+    conn.expire::<_, ()>(&key, ttl_seconds)
+        .await
+        .context("expire active sieve script")?;
+    Ok(())
+}
+
+pub async fn active_script_name(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+) -> Result<Option<String>> {
+    let name: Option<String> = conn
+        .get(active_key(email))
+        .await
+        .context("read active sieve script")?;
+    Ok(name)
+}
+
+pub async fn active_script(
+    conn: &mut redis::aio::MultiplexedConnection,
+    email: &str,
+) -> Result<Option<String>> {
+    let Some(name) = active_script_name(conn, email).await? else {
+        return Ok(None);
+    };
+    let script: Option<String> = conn
+        .hget(sieve_key(email), &name)
+        .await
+        .context("read active sieve script text")?;
+    Ok(script)
+}
+
+fn sieve_key(email: &str) -> String {
+    format!("simple:mail:sieve:{}", email.to_lowercase())
+}
+
+fn active_key(email: &str) -> String {
+    format!("simple:mail:sieve-active:{}", email.to_lowercase())
 }
 
 pub async fn load_meta(

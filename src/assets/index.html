@@ -28,6 +28,7 @@
         <label class="sr" for="mailbox">收件地址</label>
         <input id="mailbox" spellcheck="false" autocomplete="off">
       </form>
+      <button type="button" id="compose" class="text-button">写信</button>
       <button type="button" id="refresh" class="text-button">刷新</button>
       <button type="button" id="lock" class="text-button">更换令牌</button>
     </header>
@@ -37,6 +38,17 @@
         <div id="list" class="list"></div>
       </section>
       <section class="reader" aria-label="邮件内容">
+        <form id="send-form" class="compose" hidden>
+          <h1>写一封纯文本邮件</h1>
+          <label for="send-to">收件人</label>
+          <input id="send-to" name="to" autocomplete="off" spellcheck="false" required>
+          <label for="send-subject">主题</label>
+          <input id="send-subject" name="subject" autocomplete="off">
+          <label for="send-text">正文</label>
+          <textarea id="send-text" name="text"></textarea>
+          <p id="send-status" role="status"></p>
+          <button type="submit">发送</button>
+        </form>
         <div id="reader"></div>
       </section>
     </div>

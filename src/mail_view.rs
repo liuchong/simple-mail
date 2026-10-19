@@ -762,7 +762,7 @@ fn cid_value_end(html: &str, from: usize) -> usize {
         .unwrap_or(html.len())
 }
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
     let mut index = 0;
@@ -790,6 +790,42 @@ fn base64_encode(data: &[u8]) -> String {
         out.push('=');
     }
     out
+}
+
+pub(crate) fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        let chunk = &bytes[index..index + 4];
+        index += 4;
+        let pad = chunk.iter().rev().take_while(|byte| **byte == b'=').count();
+        if pad > 2 || chunk[..4 - pad].contains(&b'=') {
+            return None;
+        }
+        let mut acc = 0u32;
+        for byte in &chunk[..4 - pad] {
+            acc = (acc << 6) | u32::from(value(*byte)?);
+        }
+        acc <<= 6 * pad as u32;
+        for shift in (pad..3).rev() {
+            out.push((acc >> (8 * shift)) as u8);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
