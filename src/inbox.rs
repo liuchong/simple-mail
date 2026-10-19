@@ -6,7 +6,7 @@ use axum::http::{header, HeaderMap, Response, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tracing::error;
+use tracing::{error, info};
 use uuid::Uuid;
 
 use crate::archive::MessageMeta;
@@ -149,12 +149,13 @@ async fn send_handler(
         ttl_seconds: state.config.archive_ttl as i64,
         max_messages: state.config.archive_max_messages as isize,
         smarthost: state.config.outbound_smarthost,
-        tls: None,
+        tls: state.config.outbound_tls.clone(),
     };
     let mut conn = state.redis.clone();
     let id = mailbox::submit(&mut conn, &delivery, &from, std::slice::from_ref(&to), &raw)
         .await
-        .map_err(internal)?;
+        .map_err(|err| send_failed(&from, &to, err))?;
+    info!(from = %from, to = %to, "message accepted");
     Ok(Json(SendResponse {
         id,
         message: "已发送".to_string(),
@@ -197,8 +198,15 @@ async fn flag_handler(
 }
 
 pub(crate) fn plain_message(from: &str, to: &str, subject: &str, text: &str) -> Vec<u8> {
+    let domain = from
+        .rsplit_once('@')
+        .map(|(_, domain)| domain)
+        .unwrap_or("localhost");
+    let message_id = format!("<{}@{}>", Uuid::new_v4().simple(), domain);
+    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S +0000");
     let mut raw = format!(
-        "From: <{from}>\r\nTo: <{to}>\r\nSubject: {subject}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n"
+        "From: <{from}>\r\nTo: <{to}>\r\nDate: {date}\r\nMessage-ID: {message_id}\r\nSubject: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n",
+        encoded_subject(subject)
     );
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     if normalized.is_empty() {
@@ -210,6 +218,31 @@ pub(crate) fn plain_message(from: &str, to: &str, subject: &str, text: &str) -> 
         }
     }
     raw.into_bytes()
+}
+
+fn encoded_subject(subject: &str) -> String {
+    if subject.is_ascii() {
+        return subject.to_string();
+    }
+    let mut words = Vec::new();
+    let mut chunk = String::new();
+    for ch in subject.chars() {
+        if !chunk.is_empty() && chunk.len() + ch.len_utf8() > 45 {
+            words.push(format!(
+                "=?utf-8?B?{}?=",
+                mail_view::base64_encode(chunk.as_bytes())
+            ));
+            chunk.clear();
+        }
+        chunk.push(ch);
+    }
+    if !chunk.is_empty() {
+        words.push(format!(
+            "=?utf-8?B?{}?=",
+            mail_view::base64_encode(chunk.as_bytes())
+        ));
+    }
+    words.join(" ")
 }
 
 fn normalize_recipient(value: &str) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
@@ -464,6 +497,31 @@ fn part_not_found() -> (StatusCode, Json<ErrorResponse>) {
 fn internal(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
     error!(error = %err, "mailbox query failed");
     internal_static()
+}
+
+fn send_failed(from: &str, to: &str, err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
+    let detail = format!("{err:#}");
+    error!(from, to, error = %detail, "send failed");
+    let message = if detail.contains("no outbound route") {
+        "没有出站 DNS，外域邮件无法投递"
+    } else if detail.contains("STARTTLS advertised and no client trust is configured") {
+        "出站需要证书校验，当前没有信任库"
+    } else if detail.contains("TLS handshake failed") {
+        "出站证书校验失败"
+    } else if detail.contains("rejected:") {
+        "对方服务器拒绝了这封邮件"
+    } else if detail.to_ascii_lowercase().contains("redis") {
+        "Redis query failed"
+    } else {
+        "发送失败"
+    };
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(ErrorResponse {
+            error: "internal_error",
+            message,
+        }),
+    )
 }
 
 fn internal_static() -> (StatusCode, Json<ErrorResponse>) {

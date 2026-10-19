@@ -932,7 +932,7 @@ impl Session {
             ttl_seconds: self.config.archive_ttl as i64,
             max_messages: self.config.archive_max_messages as isize,
             smarthost: self.config.outbound_smarthost,
-            tls: None,
+            tls: self.config.outbound_tls.clone(),
         }
     }
 

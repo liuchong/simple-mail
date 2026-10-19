@@ -160,7 +160,12 @@ impl Config {
                 _ => anyhow::bail!("TLS_CERT_FILE and TLS_KEY_FILE must both be set"),
             },
             delivery_failures: Vec::new(),
-            outbound_tls: None,
+            outbound_tls: match env::var("OUTBOUND_CA_FILE") {
+                Ok(value) if !value.trim().is_empty() => {
+                    Some(outbound::load_client_trust(value.trim())?)
+                }
+                _ => None,
+            },
             outbound_smarthost: match env::var("OUTBOUND_SMARTHOST") {
                 Ok(value) if !value.trim().is_empty() => {
                     Some(value.parse().context("OUTBOUND_SMARTHOST")?)
@@ -861,19 +866,11 @@ impl SmtpSession {
             .and_then(|recipient| recipient.rsplit_once('@'))
             .map(|(_, domain)| domain.to_string())
             .context("recipient has no domain")?;
-        let addr = if let Some(addr) = self.config.outbound_smarthost {
-            addr
-        } else {
-            let resolver = env::var("DNS_RESOLVER")
-                .ok()
-                .and_then(|value| value.parse().ok())
-                .context("no outbound route")?;
-            outbound::lookup_mx(resolver, &domain, 25).await?
-        };
+        let target = outbound::resolve_submit_host(self.config.outbound_smarthost, &domain).await?;
         let hop = outbound::Hop {
-            addr,
-            name: domain,
-            tls: None,
+            addr: target.addr,
+            name: target.host,
+            tls: self.config.outbound_tls.clone(),
         };
         outbound::submit(
             &hop,
@@ -1092,21 +1089,17 @@ impl SmtpSession {
     }
 
     async fn failure_report_hop(&self, reverse: &str) -> Option<outbound::Hop> {
-        let name = reverse
+        let domain = reverse
             .rsplit_once('@')
             .map(|(_, domain)| domain.to_string())
             .unwrap_or_else(|| self.config.domain.clone());
-        let addr = if let Some(addr) = self.config.outbound_smarthost {
-            addr
-        } else {
-            let resolver = env::var("DNS_RESOLVER").ok()?.parse().ok()?;
-            let domain = reverse.rsplit_once('@')?.1;
-            outbound::lookup_mx(resolver, domain, 25).await.ok()?
-        };
+        let target = outbound::resolve_submit_host(self.config.outbound_smarthost, &domain)
+            .await
+            .ok()?;
         Some(outbound::Hop {
-            addr,
-            name,
-            tls: None,
+            addr: target.addr,
+            name: target.host,
+            tls: self.config.outbound_tls.clone(),
         })
     }
 
@@ -2253,7 +2246,7 @@ fn mail_delivery(state: &ApiState) -> mailbox::Delivery {
         ttl_seconds: state.config.archive_ttl as i64,
         max_messages: state.config.archive_max_messages as isize,
         smarthost: state.config.outbound_smarthost,
-        tls: None,
+        tls: state.config.outbound_tls.clone(),
     }
 }
 
@@ -5946,6 +5939,96 @@ mod tests {
         assert!(delivered.contains("Subject: Foreign\r\n"), "{delivered}");
         assert!(delivered.contains("foreign body"), "{delivered}");
         assert!(!delivered.contains("MAIL FROM"), "{delivered}");
+    }
+
+    #[tokio::test]
+    async fn reader_send_uses_the_configured_trust() {
+        let (server_tls, trust) = test_tls_pair();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = listener.local_addr().unwrap();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let slot = received.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            writer.write_all(b"220 mock ESMTP\r\n").await.unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                if line.to_ascii_uppercase().starts_with("EHLO") {
+                    writer
+                        .write_all(b"250-mock\r\n250-STARTTLS\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                if line.to_ascii_uppercase().starts_with("STARTTLS") {
+                    writer
+                        .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                        .await
+                        .unwrap();
+                    break;
+                }
+                writer
+                    .write_all(b"530 5.7.0 Must issue STARTTLS first\r\n")
+                    .await
+                    .unwrap();
+            }
+            let tcp = reader.into_inner().reunite(writer).unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(server_tls)
+                .accept(tcp)
+                .await
+                .unwrap();
+            let (reader, mut writer) = tokio::io::split(tls);
+            let mut reader = BufReader::new(reader);
+            let _ = tls_line(&mut reader).await;
+            writer.write_all(b"250-mock\r\n250 OK\r\n").await.unwrap();
+            let _ = tls_line(&mut reader).await;
+            writer.write_all(b"250 2.1.0 OK\r\n").await.unwrap();
+            let _ = tls_line(&mut reader).await;
+            writer.write_all(b"250 2.1.5 OK\r\n").await.unwrap();
+            let _ = tls_line(&mut reader).await;
+            writer
+                .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                .await
+                .unwrap();
+            let body = tls_data(&mut reader).await;
+            *slot.lock().unwrap() = body;
+            writer.write_all(b"250 2.0.0 OK\r\n").await.unwrap();
+        });
+
+        let mut config = test_config(50);
+        config.outbound_smarthost = Some(relay);
+        config.outbound_tls = Some(trust);
+        let state = Arc::new(ApiState {
+            config,
+            redis: test_redis().await,
+            stats: Arc::new(Stats::default()),
+        });
+        let app = Router::new().merge(inbox::routes()).with_state(state);
+        let sent = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/email/send")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::from(
+                        r#"{"from":"sender@box.test","to":"user@localhost","subject":"Trusted","text":"trusted body"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = sent.status();
+        let sent_body = axum::body::to_bytes(sent.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(status, StatusCode::OK, "{sent_body:?}");
+        let delivered = String::from_utf8(received.lock().unwrap().clone()).unwrap();
+        assert!(delivered.contains("Subject: Trusted\r\n"), "{delivered}");
+        assert!(delivered.contains("trusted body"), "{delivered}");
     }
 
     #[tokio::test]

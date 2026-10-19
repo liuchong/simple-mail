@@ -22,6 +22,27 @@ pub async fn submit(hop: &Hop, envelope: &Envelope, raw: &[u8]) -> Result<String
     submit_checked(hop, envelope, raw, false, &[]).await
 }
 
+pub fn load_client_trust(path: &str) -> Result<Arc<tokio_rustls::rustls::ClientConfig>> {
+    let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+    let bytes = std::fs::read(path).context("failed to read outbound CA file")?;
+    let certs = rustls_pemfile::certs(&mut std::io::Cursor::new(bytes))
+        .collect::<std::io::Result<Vec<_>>>()
+        .context("failed to parse outbound CA file")?;
+    if certs.is_empty() {
+        anyhow::bail!("outbound CA file has no certificates");
+    }
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    let (added, _) = roots.add_parsable_certificates(certs);
+    if added == 0 {
+        anyhow::bail!("outbound CA file has no usable certificates");
+    }
+    Ok(Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
 pub async fn submit_tls(hop: &Hop, envelope: &Envelope, raw: &[u8]) -> Result<String> {
     if hop.tls.is_none() {
         anyhow::bail!("redirect requires verified TLS");
@@ -96,7 +117,7 @@ async fn submit_checked(
     let greeting = read_reply(&mut reader).await?;
     expect_reply(&greeting, '2', "greeting")?;
     writer
-        .write_all(b"EHLO simple-mail-server\r\n")
+        .write_all(ehlo_line(envelope).as_bytes())
         .await
         .context("write EHLO")?;
     writer.flush().await?;
@@ -122,12 +143,13 @@ async fn submit_checked(
             .into_inner()
             .reunite(writer)
             .context("reunite connection for TLS")?;
-        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(hop.name.clone())
+        let server_name = hop.name.clone();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(server_name.clone())
             .map_err(|_| anyhow::anyhow!("invalid TLS server name"))?;
         let tls = tokio_rustls::TlsConnector::from(config)
             .connect(name, tcp)
             .await
-            .context("TLS handshake failed")?;
+            .map_err(|err| anyhow::anyhow!("TLS handshake failed for {server_name}: {err}"))?;
         if !tlsa.is_empty() {
             let matched = tls
                 .get_ref()
@@ -143,7 +165,7 @@ async fn submit_checked(
         let mut reader = BufReader::new(reader);
         let mut writer = writer;
         writer
-            .write_all(b"EHLO simple-mail-server\r\n")
+            .write_all(ehlo_line(envelope).as_bytes())
             .await
             .context("write EHLO")?;
         writer.flush().await?;
@@ -152,6 +174,16 @@ async fn submit_checked(
         return send_message(&mut reader, &mut writer, &again, envelope, raw).await;
     }
     send_message(&mut reader, &mut writer, &ehlo, envelope, raw).await
+}
+
+fn ehlo_line(envelope: &Envelope) -> String {
+    let name = envelope
+        .mail_from
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.trim())
+        .filter(|domain| domain.contains('.'))
+        .unwrap_or("localhost");
+    format!("EHLO {name}\r\n")
 }
 
 fn recipient_domains(envelope: &Envelope) -> Result<Vec<String>> {
@@ -469,7 +501,7 @@ async fn read_reply<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<String> {
 fn expect_reply(reply: &str, class: char, what: &str) -> Result<()> {
     match reply.chars().next() {
         Some(code) if code == class => Ok(()),
-        _ => anyhow::bail!("{what} rejected"),
+        _ => anyhow::bail!("{what} rejected: {}", reply.trim()),
     }
 }
 
@@ -522,7 +554,26 @@ pub fn select_hop(
     lookup()
 }
 
-pub async fn lookup_mx(resolver: SocketAddr, domain: &str, port: u16) -> Result<SocketAddr> {
+pub struct MxTarget {
+    pub host: String,
+    pub addr: SocketAddr,
+}
+
+pub async fn resolve_submit_host(smarthost: Option<SocketAddr>, domain: &str) -> Result<MxTarget> {
+    if let Some(addr) = smarthost {
+        return Ok(MxTarget {
+            host: domain.to_string(),
+            addr,
+        });
+    }
+    let resolver = std::env::var("DNS_RESOLVER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .context("no outbound route")?;
+    lookup_mx(resolver, domain, 25).await
+}
+
+pub async fn lookup_mx(resolver: SocketAddr, domain: &str, port: u16) -> Result<MxTarget> {
     let mx = dns_query(resolver, domain, 15).await?;
     let hosts = parse_mx(&mx)?;
     let host = hosts
@@ -530,12 +581,19 @@ pub async fn lookup_mx(resolver: SocketAddr, domain: &str, port: u16) -> Result<
         .min_by_key(|item| item.0)
         .context("no MX record")?
         .1;
+    let host = host.trim_end_matches('.').to_string();
+    if host.is_empty() {
+        anyhow::bail!("no MX record");
+    }
     let address = dns_query(resolver, &host, 1).await?;
     let ip = parse_a(&address)?
         .into_iter()
         .next()
         .context("no address")?;
-    Ok(SocketAddr::new(ip, port))
+    Ok(MxTarget {
+        host,
+        addr: SocketAddr::new(ip, port),
+    })
 }
 
 async fn dns_query(resolver: SocketAddr, domain: &str, qtype: u16) -> Result<Vec<u8>> {
@@ -932,6 +990,83 @@ mod tests {
         assert_eq!(received.lock().unwrap().as_slice(), message());
     }
 
+    #[tokio::test]
+    async fn submit_uses_a_pem_trust_file_for_starttls() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["localhost".into()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("simple-mail-ca-{}.pem", uuid::Uuid::new_v4()));
+        std::fs::write(&path, cert.pem()).unwrap();
+        let trust = load_client_trust(path.to_str().unwrap()).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let key_der =
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let server = tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], key_der)
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let slot = received.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            writer.write_all(b"220 mock ESMTP\r\n").await.unwrap();
+            let _ = read_line(&mut reader).await;
+            writer
+                .write_all(b"250-mock\r\n250-STARTTLS\r\n250 OK\r\n")
+                .await
+                .unwrap();
+            let start = read_line(&mut reader).await;
+            assert!(
+                start.to_ascii_uppercase().starts_with("STARTTLS"),
+                "{start}"
+            );
+            writer
+                .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                .await
+                .unwrap();
+            let tcp = reader.into_inner().reunite(writer).unwrap();
+            let tls = tokio_rustls::TlsAcceptor::from(Arc::new(server))
+                .accept(tcp)
+                .await
+                .unwrap();
+            let (reader, mut writer) = tokio::io::split(tls);
+            let mut reader = BufReader::new(reader);
+            let _ = read_tls_line(&mut reader).await;
+            writer.write_all(b"250-mock\r\n250 OK\r\n").await.unwrap();
+            let _ = read_tls_line(&mut reader).await;
+            writer.write_all(b"250 2.1.0 OK\r\n").await.unwrap();
+            let _ = read_tls_line(&mut reader).await;
+            writer.write_all(b"250 2.1.5 OK\r\n").await.unwrap();
+            let _ = read_tls_line(&mut reader).await;
+            writer
+                .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                .await
+                .unwrap();
+            let body = read_tls_data(&mut reader).await;
+            *slot.lock().unwrap() = body;
+            writer.write_all(b"250 2.0.0 OK\r\n").await.unwrap();
+        });
+        let reply = submit(
+            &Hop {
+                addr,
+                name: "localhost".into(),
+                tls: Some(trust),
+            },
+            &envelope(),
+            &message(),
+        )
+        .await
+        .unwrap();
+        assert!(reply.starts_with("250"), "{reply}");
+        assert_eq!(received.lock().unwrap().as_slice(), message());
+    }
+
     async fn read_tls_line<R: tokio::io::AsyncBufRead + Unpin>(reader: &mut R) -> String {
         let mut line = String::new();
         tokio::time::timeout(
@@ -1017,8 +1152,115 @@ mod tests {
                 socket.send_to(&reply, peer).await.unwrap();
             }
         });
-        let addr = lookup_mx(resolver, "example.com", 2525).await.unwrap();
-        assert_eq!(addr, "127.0.0.1:2525".parse().unwrap());
+        let found = lookup_mx(resolver, "example.com", 2525).await.unwrap();
+        assert_eq!(found.host, "mx.test");
+        assert_eq!(found.addr, "127.0.0.1:2525".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn starttls_checks_the_mx_host_not_the_recipient_domain() {
+        let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let params = rcgen::CertificateParams::new(vec!["mx.test".into()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots.add(cert.der().clone()).unwrap();
+        let trust = Arc::new(
+            tokio_rustls::rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let key_der =
+            tokio_rustls::rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let server = Arc::new(
+            tokio_rustls::rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key_der)
+                .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let slot = received.clone();
+        let accept_server = server.clone();
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let server = accept_server.clone();
+                let slot = slot.clone();
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut reader = BufReader::new(reader);
+                    writer.write_all(b"220 mock ESMTP\r\n").await.unwrap();
+                    let _ = read_line(&mut reader).await;
+                    writer
+                        .write_all(b"250-mock\r\n250-STARTTLS\r\n250 OK\r\n")
+                        .await
+                        .unwrap();
+                    let start = read_line(&mut reader).await;
+                    if !start.to_ascii_uppercase().starts_with("STARTTLS") {
+                        return;
+                    }
+                    writer
+                        .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+                        .await
+                        .unwrap();
+                    let tcp = reader.into_inner().reunite(writer).unwrap();
+                    let tls = tokio_rustls::TlsAcceptor::from(server).accept(tcp).await;
+                    let Ok(tls) = tls else {
+                        return;
+                    };
+                    let (reader, mut writer) = tokio::io::split(tls);
+                    let mut reader = BufReader::new(reader);
+                    let _ = read_tls_line(&mut reader).await;
+                    writer.write_all(b"250 OK\r\n").await.unwrap();
+                    let _ = read_tls_line(&mut reader).await;
+                    writer.write_all(b"250 2.1.0 OK\r\n").await.unwrap();
+                    let _ = read_tls_line(&mut reader).await;
+                    writer.write_all(b"250 2.1.5 OK\r\n").await.unwrap();
+                    let _ = read_tls_line(&mut reader).await;
+                    writer
+                        .write_all(b"354 End data with <CR><LF>.<CR><LF>\r\n")
+                        .await
+                        .unwrap();
+                    let body = read_tls_data(&mut reader).await;
+                    *slot.lock().unwrap() = body;
+                    writer.write_all(b"250 2.0.0 OK\r\n").await.unwrap();
+                });
+            }
+        });
+
+        let wrong = submit(
+            &Hop {
+                addr,
+                name: "example.com".into(),
+                tls: Some(trust.clone()),
+            },
+            &envelope(),
+            &message(),
+        )
+        .await;
+        let wrong = wrong.expect_err("recipient domain must not match the MX certificate");
+        assert!(
+            wrong
+                .to_string()
+                .contains("TLS handshake failed for example.com"),
+            "{wrong:#}"
+        );
+
+        let reply = submit(
+            &Hop {
+                addr,
+                name: "mx.test".into(),
+                tls: Some(trust),
+            },
+            &envelope(),
+            &message(),
+        )
+        .await
+        .unwrap();
+        assert!(reply.starts_with("250"), "{reply}");
+        assert_eq!(received.lock().unwrap().as_slice(), message());
     }
 
     fn dns_answer(query: &[u8]) -> Vec<u8> {

@@ -97,19 +97,11 @@ async fn redirect(config: &Config, mail_from: &str, recipient: &str, raw: &[u8])
         .rsplit_once('@')
         .map(|(_, domain)| domain.to_string())
         .context("recipient has no domain")?;
-    let addr = if let Some(addr) = config.outbound_smarthost {
-        addr
-    } else {
-        let resolver = std::env::var("DNS_RESOLVER")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .context("no outbound route")?;
-        outbound::lookup_mx(resolver, &domain, 25).await?
-    };
+    let target = outbound::resolve_submit_host(config.outbound_smarthost, &domain).await?;
     outbound::submit_tls(
         &Hop {
-            addr,
-            name: domain,
+            addr: target.addr,
+            name: target.host,
             tls: Some(tls),
         },
         &Envelope {

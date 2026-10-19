@@ -206,19 +206,11 @@ async fn relay(
         .and_then(|recipient| recipient.rsplit_once('@'))
         .map(|(_, domain)| domain.to_string())
         .context("recipient has no domain")?;
-    let addr = if let Some(addr) = delivery.smarthost {
-        addr
-    } else {
-        let resolver = std::env::var("DNS_RESOLVER")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .context("no outbound route")?;
-        outbound::lookup_mx(resolver, &domain, 25).await?
-    };
+    let target = outbound::resolve_submit_host(delivery.smarthost, &domain).await?;
     outbound::submit(
         &Hop {
-            addr,
-            name: domain,
+            addr: target.addr,
+            name: target.host,
             tls: delivery.tls.clone(),
         },
         &Envelope {

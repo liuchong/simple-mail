@@ -46,17 +46,14 @@ pub async fn maybe_send(
 }
 
 async fn route(config: &Config, recipient: &str) -> Option<Hop> {
-    let name = recipient.rsplit_once('@')?.1.to_string();
-    let addr = if let Some(addr) = config.outbound_smarthost {
-        addr
-    } else {
-        let resolver = std::env::var("DNS_RESOLVER").ok()?.parse().ok()?;
-        outbound::lookup_mx(resolver, &name, 25).await.ok()?
-    };
+    let domain = recipient.rsplit_once('@')?.1.to_string();
+    let target = outbound::resolve_submit_host(config.outbound_smarthost, &domain)
+        .await
+        .ok()?;
     Some(Hop {
-        addr,
-        name,
-        tls: None,
+        addr: target.addr,
+        name: target.host,
+        tls: config.outbound_tls.clone(),
     })
 }
 
