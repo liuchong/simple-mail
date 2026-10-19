@@ -118,6 +118,97 @@ pub async fn set_flags(
     archive::replace_flags(conn, id, flags).await
 }
 
+pub struct AcceptedSend {
+    pub id: Option<String>,
+    pub digest: String,
+    pub duplicate: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RememberedSend {
+    id: Option<String>,
+}
+
+pub fn message_digest(from: &str, to: &str, subject: &str, text: &str) -> String {
+    let mut material = Vec::new();
+    material.extend_from_slice(from.as_bytes());
+    material.push(b'\n');
+    material.extend_from_slice(to.as_bytes());
+    material.push(b'\n');
+    material.extend_from_slice(subject.as_bytes());
+    material.push(b'\n');
+    material.extend_from_slice(text.as_bytes());
+    outbound::sha256(&material)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub async fn submit_once(
+    conn: &mut redis::aio::MultiplexedConnection,
+    delivery: &Delivery,
+    from: &str,
+    to: &str,
+    subject: &str,
+    text: &str,
+    raw: &[u8],
+) -> Result<AcceptedSend> {
+    let digest = message_digest(from, to, subject, text);
+    let key = format!("simple:mail:send:{digest}");
+    let claimed: Option<String> = redis::cmd("SET")
+        .arg(&key)
+        .arg("pending")
+        .arg("NX")
+        .arg("EX")
+        .arg(7 * 24 * 60 * 60)
+        .query_async(conn)
+        .await
+        .context("remember outbound mail")?;
+    if claimed.is_none() {
+        let existing: Option<String> = redis::cmd("GET")
+            .arg(&key)
+            .query_async(conn)
+            .await
+            .context("read remembered mail")?;
+        return match existing.as_deref() {
+            Some(stored) if stored != "pending" => {
+                let remembered: RememberedSend =
+                    serde_json::from_str(stored).context("decode remembered mail")?;
+                Ok(AcceptedSend {
+                    id: remembered.id,
+                    digest,
+                    duplicate: true,
+                })
+            }
+            _ => anyhow::bail!("message is already sending"),
+        };
+    }
+    let recipient = to.to_string();
+    match submit(conn, delivery, from, std::slice::from_ref(&recipient), raw).await {
+        Ok(id) => {
+            let json = serde_json::to_string(&RememberedSend { id: id.clone() })
+                .context("encode remembered mail")?;
+            redis::cmd("SET")
+                .arg(&key)
+                .arg(json)
+                .arg("EX")
+                .arg(7 * 24 * 60 * 60)
+                .query_async::<_, ()>(conn)
+                .await
+                .context("store remembered mail")?;
+            Ok(AcceptedSend {
+                id,
+                digest,
+                duplicate: false,
+            })
+        }
+        Err(err) => {
+            let _: redis::RedisResult<()> = redis::cmd("DEL").arg(&key).query_async(conn).await;
+            Err(err)
+        }
+    }
+}
+
 pub async fn submit(
     conn: &mut redis::aio::MultiplexedConnection,
     delivery: &Delivery,

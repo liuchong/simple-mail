@@ -116,6 +116,11 @@ input {
   font-weight: 600;
 }
 
+.compose button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 .form-error {
   min-height: 1.2em;
   margin: 12px 0 0;

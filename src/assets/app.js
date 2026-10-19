@@ -18,6 +18,9 @@ const sendTo = document.querySelector("#send-to");
 const sendSubject = document.querySelector("#send-subject");
 const sendText = document.querySelector("#send-text");
 const sendStatus = document.querySelector("#send-status");
+const sendButton = document.querySelector("#send-button");
+const sentKeys = new Set();
+let sending = false;
 
 const state = {
   token: sessionStorage.getItem(tokenKey) || "",
@@ -75,6 +78,16 @@ sendForm.addEventListener("submit", (event) => {
     sendStatus.textContent = error.message;
   });
 });
+
+for (const field of [sendTo, sendSubject, sendText]) {
+  field.addEventListener("input", () => {
+    if (sending) return;
+    sendButton.disabled = sentKeys.has(canonicalMail());
+    if (!sendButton.disabled && sendStatus.textContent.startsWith("这封邮件已经发送")) {
+      sendStatus.textContent = "";
+    }
+  });
+}
 
 document.querySelector("#refresh").addEventListener("click", () => {
   loadList().catch((error) => {
@@ -151,9 +164,35 @@ async function loadList() {
   render();
 }
 
+function canonicalMail() {
+  return [
+    state.email.trim().toLowerCase(),
+    sendTo.value.trim().toLowerCase(),
+    sendSubject.value,
+    sendText.value,
+  ].join("\n");
+}
+
+function releaseSendButton() {
+  sending = false;
+  sendButton.textContent = "发送";
+  sendButton.disabled = sentKeys.has(canonicalMail());
+}
+
 async function sendMail() {
-  sendStatus.className = "";
-  sendStatus.textContent = "";
+  if (sending) return;
+  const key = canonicalMail();
+  if (sentKeys.has(key)) {
+    sendButton.disabled = true;
+    sendStatus.className = "send-status";
+    sendStatus.textContent = "这封邮件已经发送";
+    return;
+  }
+  sending = true;
+  sendButton.disabled = true;
+  sendButton.textContent = "正在发送";
+  sendStatus.className = "send-status";
+  sendStatus.textContent = "正在发送";
   const response = await fetch("/v1/email/send", {
     method: "POST",
     headers: {
@@ -168,23 +207,26 @@ async function sendMail() {
     }),
   });
   if (response.status === 401) {
+    releaseSendButton();
     showGate("访问令牌无效");
     throw new Error("访问令牌无效");
   }
-  if (!response.ok) throw new Error(await errorMessage(response));
+  if (!response.ok) {
+    releaseSendButton();
+    throw new Error(await errorMessage(response));
+  }
   const data = await response.json();
-  sendTo.value = "";
-  sendSubject.value = "";
-  sendText.value = "";
+  sentKeys.add(key);
+  const mark = data.digest ? data.digest.slice(0, 12) : "";
+  sendStatus.className = "send-status";
+  sendStatus.textContent = mark ? `${data.message || "已发送"} ${mark}` : data.message || "已发送";
+  releaseSendButton();
   if (data.id) {
     sendForm.hidden = true;
     reader.hidden = false;
     await loadList();
     await selectMessage(data.id);
-    return;
   }
-  sendStatus.className = "send-status";
-  sendStatus.textContent = data.message || "";
 }
 
 async function selectMessage(id) {

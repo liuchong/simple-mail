@@ -1838,8 +1838,22 @@ struct MailSendRequest {
 
 #[derive(Clone, Serialize, JsonSchema)]
 struct MailSendResponse {
+    #[schemars(
+        description = "Archive id when the recipient is on this server. Null when the recipient is outside this server."
+    )]
     id: Option<String>,
+    #[schemars(
+        description = "sent on the first delivery, already sent when the same content was delivered before."
+    )]
     message: String,
+    #[schemars(
+        description = "SHA-256 of from, to, subject, and text. The same digest is one message."
+    )]
+    digest: String,
+    #[schemars(
+        description = "True when this call returned the first result and did not send again."
+    )]
+    duplicate: bool,
 }
 
 #[derive(Clone, Deserialize, JsonSchema)]
@@ -2264,6 +2278,18 @@ fn mcp_mailbox_error(err: anyhow::Error) -> String {
             "This part is not in the message. Call mail_get, then retry mail_part.",
             "mail_get",
         )
+    } else if detail.contains("already sending") {
+        mcp_step(
+            "already_sending",
+            "This message is already being sent. Call mail_send again with the same from, to, subject, and text to receive the first result.",
+            "mail_send",
+        )
+    } else if detail.contains("rejected:") {
+        mcp_step(
+            "rejected",
+            "The recipient server refused the message. Change the recipient or the text, then call mail_send.",
+            "mail_send",
+        )
     } else if detail.contains("unsupported flag") {
         mcp_step(
             "invalid_flag",
@@ -2335,7 +2361,7 @@ Success contains id, from, to, subject, text, received_at, and flags. text is th
 
 Example: send plain text
 {\"name\":\"mail_send\",\"arguments\":{\"from\":\"user@example.com\",\"to\":\"dest@example.com\",\"subject\":\"Hello\",\"text\":\"Plain text body\"}}
-Success contains id and message. id is present when the recipient is on this server. id is null when the recipient is outside this server and the message was submitted. If to is missing, next_tool is mail_send. After a local send, call mail_list with the local recipient to see the copy.
+Success contains id, message, digest, and duplicate. digest is the identity of from, to, subject, and text. The same four fields are one message: a repeat returns the first result, duplicate is true, and the message is not sent again. id is present when the recipient is on this server. id is null when the recipient is outside this server and the message was submitted. If from is missing, next_tool is generate_email. If to is missing, next_tool is mail_send. If the error says the message is already being sent, call mail_send again with the same arguments. After a local send, call mail_list with the local recipient to see the copy.
 
 Example: read a part
 {\"name\":\"mail_part\",\"arguments\":{\"email\":\"user@example.com\",\"id\":\"MESSAGE_ID\",\"path\":\"\"}}
@@ -2671,7 +2697,7 @@ impl MailTools {
 
     #[tool(
         name = "mail_send",
-        description = "When: you want to send a plain text message. Parameters: from is a mailbox on this server, to is the recipient, subject is one line, and text is the body. Success: id and message. id is present when the recipient is on this server and null when the recipient is outside it. Failure: a missing from uses next_tool generate_email. A missing or invalid to uses next_tool mail_send. Next: mail_list with the local recipient to read the copy."
+        description = "When: you want to send one plain text message and do not already have its digest. Parameters: from is a mailbox on this server, to is one recipient address, subject is one line, and text is the body. The identity is a digest of from, to, subject, and text. Success: id, message, digest, and duplicate. id is present when the recipient is on this server and null when the recipient is outside it and the message was submitted. duplicate is false the first time. The same from, to, subject, and text returns the first result with duplicate true and does not send again. Failure: a missing from uses next_tool generate_email. A missing or invalid to uses next_tool mail_send. A line break in subject uses next_tool mail_send. If the message is already being sent, call mail_send again with the same arguments. Next: if id is present, call mail_list with to and then mail_get with that id. If id is null, the message was submitted to the recipient server. Example arguments: {\"from\":\"user@example.com\",\"to\":\"dest@example.com\",\"subject\":\"Hello\",\"text\":\"Plain text body\"}."
     )]
     async fn mail_send(
         &self,
@@ -2700,18 +2726,26 @@ impl MailTools {
         }
         let raw = inbox::plain_message(&from, &to, &params.0.subject, &params.0.text);
         let mut conn = self.state.redis.clone();
-        let id = mailbox::submit(
+        let sent = mailbox::submit_once(
             &mut conn,
             &mail_delivery(&self.state),
             &from,
-            std::slice::from_ref(&to),
+            &to,
+            &params.0.subject,
+            &params.0.text,
             &raw,
         )
         .await
         .map_err(mcp_mailbox_error)?;
         Ok(Json(MailSendResponse {
-            id,
-            message: "sent".to_string(),
+            id: sent.id,
+            message: if sent.duplicate {
+                "already sent".to_string()
+            } else {
+                "sent".to_string()
+            },
+            digest: sent.digest,
+            duplicate: sent.duplicate,
         }))
     }
 
@@ -3697,7 +3731,7 @@ mod tests {
             "get_email_raw",
             "health",
         ] {
-            assert!(names.iter().any(|item| *item == name), "missing {name}");
+            assert!(names.contains(&name), "missing {name}");
         }
         for tool in tools {
             let description = tool["description"].as_str().unwrap_or("");
@@ -3709,6 +3743,14 @@ mod tests {
                     && description.contains("Next:"),
                 "{name} description is not self-explanatory: {description}"
             );
+            if name == "mail_send" {
+                assert!(
+                    description.contains("digest")
+                        && description.contains("does not send again")
+                        && description.contains("mail_send"),
+                    "{description}"
+                );
+            }
             if let Some(properties) = tool["inputSchema"]["properties"].as_object() {
                 for (field, schema) in properties {
                     assert!(
@@ -5835,6 +5877,8 @@ mod tests {
         let script = include_str!("assets/app.js");
         assert!(script.contains("/v1/email/send"));
         assert!(script.contains("errorMessage"));
+        assert!(script.contains("正在发送"));
+        assert!(html.contains("id=\"send-button\""));
 
         let denied = app
             .clone()
@@ -5939,6 +5983,93 @@ mod tests {
         assert!(delivered.contains("Subject: Foreign\r\n"), "{delivered}");
         assert!(delivered.contains("foreign body"), "{delivered}");
         assert!(!delivered.contains("MAIL FROM"), "{delivered}");
+    }
+
+    #[tokio::test]
+    async fn reader_send_same_content_once() {
+        let state = Arc::new(ApiState {
+            config: test_config(50),
+            redis: test_redis().await,
+            stats: Arc::new(Stats::default()),
+        });
+        let app = Router::new()
+            .merge(inbox::routes())
+            .with_state(state.clone());
+        let local = format!("once-{}@box.test", uuid::Uuid::new_v4().simple());
+        let body = format!(
+            r#"{{"from":"sender@box.test","to":"{local}","subject":"Once","text":"same body"}}"#
+        );
+        let first = post_plain_send(app.clone(), &body).await;
+        assert_eq!(first.0, StatusCode::OK);
+        assert_eq!(first.1["duplicate"], false);
+        let second = post_plain_send(app.clone(), &body).await;
+        assert_eq!(second.0, StatusCode::OK);
+        assert_eq!(second.1["duplicate"], true);
+        assert_eq!(second.1["id"], first.1["id"]);
+        assert_eq!(second.1["digest"], first.1["digest"]);
+        let changed = body.replace("same body", "other body");
+        let third = post_plain_send(app.clone(), &changed).await;
+        assert_eq!(third.0, StatusCode::OK);
+        assert_eq!(third.1["duplicate"], false);
+        assert_ne!(third.1["id"], first.1["id"]);
+
+        let listed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/inbox?email={local}"))
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let listed_body = axum::body::to_bytes(listed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let listed_json: serde_json::Value = serde_json::from_slice(&listed_body).unwrap();
+        assert_eq!(listed_json["messages"].as_array().map(Vec::len), Some(2));
+
+        let digest = mailbox::message_digest("sender@box.test", &local, "Pending", "wait");
+        let mut conn = state.redis.clone();
+        redis::cmd("SET")
+            .arg(format!("simple:mail:send:{digest}"))
+            .arg("pending")
+            .arg("EX")
+            .arg(60)
+            .query_async::<_, ()>(&mut conn)
+            .await
+            .unwrap();
+        let pending = post_plain_send(
+            app,
+            &format!(
+                r#"{{"from":"sender@box.test","to":"{local}","subject":"Pending","text":"wait"}}"#
+            ),
+        )
+        .await;
+        assert_eq!(pending.0, StatusCode::CONFLICT);
+        assert_eq!(pending.1["message"], "这封邮件正在发送");
+    }
+
+    async fn post_plain_send(app: Router, body: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/email/send")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
     }
 
     #[tokio::test]
@@ -7103,7 +7234,7 @@ mod tests {
         let redirected = format!(
             "From: Sender <sender@example.com>\r\nTo: {owner}\r\nSubject: Redirect\r\n\r\n.redirected\r\n"
         );
-        deliver_smtp(&config, &redirected, &[owner.clone()]).await;
+        deliver_smtp(&config, &redirected, std::slice::from_ref(&owner)).await;
         let delivered = received.lock().unwrap().clone();
         assert_eq!(delivered, redirected.as_bytes());
         let owner_mail = mailbox::list(&mut redis, &owner, 50).await.unwrap();
@@ -7195,7 +7326,7 @@ mod tests {
             let count = read.unwrap().unwrap();
             assert!(count > 0, "ManageSieve closed");
             out.push_str(&line);
-            let word = line.trim().split_whitespace().next().unwrap_or("");
+            let word = line.split_whitespace().next().unwrap_or("");
             if word.eq_ignore_ascii_case("OK")
                 || word.eq_ignore_ascii_case("NO")
                 || word.eq_ignore_ascii_case("BYE")

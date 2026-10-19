@@ -39,6 +39,8 @@ struct SendRequest {
 struct SendResponse {
     id: Option<String>,
     message: String,
+    digest: String,
+    duplicate: bool,
 }
 
 #[derive(Deserialize)]
@@ -152,13 +154,27 @@ async fn send_handler(
         tls: state.config.outbound_tls.clone(),
     };
     let mut conn = state.redis.clone();
-    let id = mailbox::submit(&mut conn, &delivery, &from, std::slice::from_ref(&to), &raw)
-        .await
-        .map_err(|err| send_failed(&from, &to, err))?;
-    info!(from = %from, to = %to, "message accepted");
+    let sent = mailbox::submit_once(
+        &mut conn,
+        &delivery,
+        &from,
+        &to,
+        &body.subject,
+        &body.text,
+        &raw,
+    )
+    .await
+    .map_err(|err| send_failed(&from, &to, err))?;
+    info!(from = %from, to = %to, duplicate = sent.duplicate, "message accepted");
     Ok(Json(SendResponse {
-        id,
-        message: "已发送".to_string(),
+        id: sent.id,
+        message: if sent.duplicate {
+            "这封邮件已经发送".to_string()
+        } else {
+            "已发送".to_string()
+        },
+        digest: sent.digest,
+        duplicate: sent.duplicate,
     }))
 }
 
@@ -502,23 +518,38 @@ fn internal(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
 fn send_failed(from: &str, to: &str, err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
     let detail = format!("{err:#}");
     error!(from, to, error = %detail, "send failed");
-    let message = if detail.contains("no outbound route") {
-        "没有出站 DNS，外域邮件无法投递"
+    let (status, message) = if detail.contains("already sending") {
+        (StatusCode::CONFLICT, "这封邮件正在发送")
+    } else if detail.contains("no outbound route") {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "没有出站 DNS，外域邮件无法投递",
+        )
     } else if detail.contains("STARTTLS advertised and no client trust is configured") {
-        "出站需要证书校验，当前没有信任库"
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "出站需要证书校验，当前没有信任库",
+        )
     } else if detail.contains("TLS handshake failed") {
-        "出站证书校验失败"
+        (StatusCode::INTERNAL_SERVER_ERROR, "出站证书校验失败")
     } else if detail.contains("rejected:") {
-        "对方服务器拒绝了这封邮件"
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "对方服务器拒绝了这封邮件",
+        )
     } else if detail.to_ascii_lowercase().contains("redis") {
-        "Redis query failed"
+        (StatusCode::INTERNAL_SERVER_ERROR, "Redis query failed")
     } else {
-        "发送失败"
+        (StatusCode::INTERNAL_SERVER_ERROR, "发送失败")
     };
     (
-        StatusCode::INTERNAL_SERVER_ERROR,
+        status,
         Json(ErrorResponse {
-            error: "internal_error",
+            error: if status == StatusCode::CONFLICT {
+                "already_sending"
+            } else {
+                "internal_error"
+            },
             message,
         }),
     )
