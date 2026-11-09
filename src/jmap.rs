@@ -12,7 +12,7 @@ use tracing::error;
 
 use crate::mail_view;
 use crate::mailbox;
-use crate::{is_domain_match, secret_matches, ApiState};
+use crate::ApiState;
 
 pub(crate) fn routes() -> Router<Arc<ApiState>> {
     Router::new()
@@ -21,14 +21,14 @@ pub(crate) fn routes() -> Router<Arc<ApiState>> {
 }
 
 async fn session(State(state): State<Arc<ApiState>>, headers: HeaderMap) -> Response {
-    let Ok(email) = authenticate(&state, &headers) else {
+    let Ok(email) = authenticate(&state, &headers).await else {
         return unauthorized();
     };
     Json(session_body(&email)).into_response()
 }
 
 async fn invoke(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: Bytes) -> Response {
-    let Ok(email) = authenticate(&state, &headers) else {
+    let Ok(email) = authenticate(&state, &headers).await else {
         return unauthorized();
     };
     let request: Value = match serde_json::from_slice(&body) {
@@ -60,7 +60,7 @@ async fn invoke(State(state): State<Arc<ApiState>>, headers: HeaderMap, body: By
     .into_response()
 }
 
-fn authenticate(state: &ApiState, headers: &HeaderMap) -> Result<String, ()> {
+async fn authenticate(state: &ApiState, headers: &HeaderMap) -> Result<String, ()> {
     let header = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -78,15 +78,19 @@ fn authenticate(state: &ApiState, headers: &HeaderMap) -> Result<String, ()> {
         return Err(());
     };
     let email = user.trim().to_lowercase();
-    let Some(expected) = state.config.mailbox_password.as_deref() else {
-        return Err(());
-    };
-    if !is_domain_match(&email, &state.config.domain)
-        || !secret_matches(password.as_bytes(), expected)
+    let mut conn = state.redis.clone();
+    match crate::password_accepted(
+        &mut conn,
+        &state.config.domain,
+        state.config.mailbox_password.as_deref(),
+        &email,
+        password.as_bytes(),
+    )
+    .await
     {
-        return Err(());
+        Ok(true) => Ok(email),
+        _ => Err(()),
     }
-    Ok(email)
 }
 
 fn unauthorized() -> Response {

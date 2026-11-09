@@ -253,7 +253,7 @@ impl Session {
         let Some(username) = self.pending_user.take() else {
             return self.err(writer, "USER first").await;
         };
-        if !self.password_ok(&username, password) {
+        if !self.password_ok(&username, password).await? {
             return self.err(writer, "authentication failed").await;
         }
         self.user = Some(username.clone());
@@ -262,18 +262,15 @@ impl Session {
         self.ok(writer, "authenticated").await
     }
 
-    fn password_ok(&self, username: &str, password: &str) -> bool {
-        let username = username.trim();
-        let local = username.split_once('@').map(|(local, _)| local);
-        self.config
-            .mailbox_password
-            .as_deref()
-            .is_some_and(|expected| {
-                local.is_some_and(|local| !local.is_empty())
-                    && crate::is_domain_match(username, &self.config.domain)
-                    && !username.contains([' ', '\r', '\n', '\0'])
-                    && crate::secret_matches(password.as_bytes(), expected)
-            })
+    async fn password_ok(&mut self, username: &str, password: &str) -> Result<bool> {
+        crate::password_accepted(
+            &mut self.redis,
+            &self.config.domain,
+            self.config.mailbox_password.as_deref(),
+            username,
+            password.as_bytes(),
+        )
+        .await
     }
 
     async fn stat<W>(&mut self, writer: &mut W) -> Result<()>

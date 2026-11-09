@@ -41,6 +41,7 @@ struct SendResponse {
     message: String,
     digest: String,
     duplicate: bool,
+    queued: bool,
 }
 
 #[derive(Deserialize)]
@@ -88,6 +89,7 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/v1/email/part", get(part_handler))
         .route("/v1/email/send", post(send_handler))
         .route("/v1/email/flag", post(flag_handler))
+        .route("/v1/mailbox/password", post(password_handler))
 }
 
 async fn page() -> Response<Body> {
@@ -152,6 +154,10 @@ async fn send_handler(
         max_messages: state.config.archive_max_messages as isize,
         smarthost: state.config.outbound_smarthost,
         tls: state.config.outbound_tls.clone(),
+        dkim_selector: state.config.dkim_selector.clone(),
+        dkim_domain: state.config.dkim_domain.clone(),
+        dkim_private_key: state.config.dkim_private_key.clone(),
+        quota_max_bytes: state.config.quota_max_bytes,
     };
     let mut conn = state.redis.clone();
     let sent = mailbox::submit_once(
@@ -170,11 +176,14 @@ async fn send_handler(
         id: sent.id,
         message: if sent.duplicate {
             "这封邮件已经发送".to_string()
+        } else if sent.queued {
+            "已接收，等待再次投递".to_string()
         } else {
             "已发送".to_string()
         },
         digest: sent.digest,
         duplicate: sent.duplicate,
+        queued: sent.queued,
     }))
 }
 
@@ -436,6 +445,43 @@ fn bytes_response(
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .body(Body::from(bytes))
         .map_err(|_| internal_static())
+}
+
+#[derive(Deserialize)]
+struct PasswordBody {
+    email: String,
+    password: String,
+}
+
+async fn password_handler(
+    State(state): State<Arc<ApiState>>,
+    headers: HeaderMap,
+    Json(body): Json<PasswordBody>,
+) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&headers, &state.config.api_token)?;
+    let email = body.email.trim().to_lowercase();
+    if !crate::is_domain_match(&email, &state.config.domain) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ErrorResponse {
+                error: "invalid_email",
+                message: "邮箱不属于这个域名",
+            }),
+        ));
+    }
+    let mut conn = state.redis.clone();
+    crate::archive::set_password(&mut conn, &email, &body.password)
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: "invalid_password",
+                    message: "密码需要 8 到 128 个字符",
+                }),
+            )
+        })?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn authorize(headers: &HeaderMap, token: &str) -> Result<(), (StatusCode, Json<ErrorResponse>)> {

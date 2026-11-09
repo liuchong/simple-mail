@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::archive::{self, MessageMeta};
 use crate::mail_view::{self, PartBytes};
-use crate::outbound::{self, Envelope, Hop};
+use crate::outbound::{self, Envelope};
 
 pub struct Delivery {
     pub domain: String,
@@ -14,6 +14,15 @@ pub struct Delivery {
     pub max_messages: isize,
     pub smarthost: Option<SocketAddr>,
     pub tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    pub dkim_selector: Option<String>,
+    pub dkim_domain: Option<String>,
+    pub dkim_private_key: Option<Vec<u8>>,
+    pub quota_max_bytes: u64,
+}
+
+pub struct Submitted {
+    pub id: Option<String>,
+    pub queued: bool,
 }
 
 pub struct StoredMail {
@@ -78,6 +87,14 @@ pub async fn append(
     if !is_local(&email, &delivery.domain) {
         anyhow::bail!("recipient is not local");
     }
+    archive::ensure_quota(
+        conn,
+        std::slice::from_ref(&email),
+        raw.len() as u64,
+        delivery.quota_max_bytes,
+        delivery.max_messages,
+    )
+    .await?;
     let flags = archive::normalize_flags(flags)?;
     let document = match mail_view::inspect(raw) {
         Ok(document) => document,
@@ -122,11 +139,14 @@ pub struct AcceptedSend {
     pub id: Option<String>,
     pub digest: String,
     pub duplicate: bool,
+    pub queued: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct RememberedSend {
     id: Option<String>,
+    #[serde(default)]
+    queued: bool,
 }
 
 pub fn message_digest(from: &str, to: &str, subject: &str, text: &str) -> String {
@@ -178,6 +198,7 @@ pub async fn submit_once(
                     id: remembered.id,
                     digest,
                     duplicate: true,
+                    queued: remembered.queued,
                 })
             }
             _ => anyhow::bail!("message is already sending"),
@@ -185,9 +206,12 @@ pub async fn submit_once(
     }
     let recipient = to.to_string();
     match submit(conn, delivery, from, std::slice::from_ref(&recipient), raw).await {
-        Ok(id) => {
-            let json = serde_json::to_string(&RememberedSend { id: id.clone() })
-                .context("encode remembered mail")?;
+        Ok(sent) => {
+            let json = serde_json::to_string(&RememberedSend {
+                id: sent.id.clone(),
+                queued: sent.queued,
+            })
+            .context("encode remembered mail")?;
             redis::cmd("SET")
                 .arg(&key)
                 .arg(json)
@@ -197,9 +221,10 @@ pub async fn submit_once(
                 .await
                 .context("store remembered mail")?;
             Ok(AcceptedSend {
-                id,
+                id: sent.id,
                 digest,
                 duplicate: false,
+                queued: sent.queued,
             })
         }
         Err(err) => {
@@ -215,7 +240,7 @@ pub async fn submit(
     mail_from: &str,
     recipients: &[String],
     raw: &[u8],
-) -> Result<Option<String>> {
+) -> Result<Submitted> {
     let recipients = archive::canonical_recipients(recipients);
     if recipients.is_empty() {
         anyhow::bail!("no recipient");
@@ -235,10 +260,12 @@ pub async fn submit(
     } else {
         Some(store_local(conn, delivery, mail_from, &local, raw).await?)
     };
-    if !foreign.is_empty() {
-        relay(delivery, mail_from, &foreign, raw).await?;
-    }
-    Ok(id)
+    let queued = if foreign.is_empty() {
+        false
+    } else {
+        relay(conn, delivery, mail_from, &foreign, raw).await?
+    };
+    Ok(Submitted { id, queued })
 }
 
 async fn owned(
@@ -247,7 +274,7 @@ async fn owned(
     id: &str,
     max_messages: isize,
 ) -> Result<()> {
-    let present = archive::message_in_box(conn, email, id, max_messages).await?;
+    let present = archive::message_held(conn, email, id, max_messages).await?;
     if present {
         Ok(())
     } else {
@@ -262,6 +289,14 @@ async fn store_local(
     recipients: &[String],
     raw: &[u8],
 ) -> Result<String> {
+    archive::ensure_quota(
+        conn,
+        recipients,
+        raw.len() as u64,
+        delivery.quota_max_bytes,
+        delivery.max_messages,
+    )
+    .await?;
     let document = mail_view::inspect(raw).map_err(|err| anyhow::anyhow!(err))?;
     let id = uuid::Uuid::new_v4().to_string();
     let meta = MessageMeta::from_document(
@@ -287,31 +322,70 @@ async fn store_local(
 }
 
 async fn relay(
+    conn: &mut redis::aio::MultiplexedConnection,
     delivery: &Delivery,
     mail_from: &str,
     recipients: &[String],
     raw: &[u8],
-) -> Result<()> {
-    let domain = recipients
-        .first()
-        .and_then(|recipient| recipient.rsplit_once('@'))
-        .map(|(_, domain)| domain.to_string())
-        .context("recipient has no domain")?;
-    let target = outbound::resolve_submit_host(delivery.smarthost, &domain).await?;
-    outbound::submit(
-        &Hop {
-            addr: target.addr,
-            name: target.host,
-            tls: delivery.tls.clone(),
-        },
-        &Envelope {
+) -> Result<bool> {
+    let signed = sign_outgoing(delivery, raw)?;
+    let mut queued = false;
+    for (domain, group) in group_by_domain(recipients) {
+        let envelope = Envelope {
             mail_from: mail_from.to_string(),
-            recipients: recipients.to_vec(),
-        },
-        raw,
-    )
-    .await?;
-    Ok(())
+            recipients: group.clone(),
+        };
+        match outbound::deliver_domain(
+            delivery.smarthost,
+            delivery.tls.clone(),
+            &domain,
+            &envelope,
+            &signed,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(err) if outbound::is_temporary(&err) => {
+                crate::queue::enqueue(conn, mail_from, &group, &domain, &signed).await?;
+                queued = true;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(queued)
+}
+
+fn sign_outgoing(delivery: &Delivery, raw: &[u8]) -> Result<Vec<u8>> {
+    match (&delivery.dkim_selector, &delivery.dkim_private_key) {
+        (Some(selector), Some(key)) if !selector.is_empty() && !key.is_empty() => {
+            crate::dkim::sign(
+                delivery.dkim_domain.as_deref().unwrap_or(&delivery.domain),
+                selector,
+                key,
+                raw,
+            )
+        }
+        _ => Ok(raw.to_vec()),
+    }
+}
+
+fn group_by_domain(recipients: &[String]) -> Vec<(String, Vec<String>)> {
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+    for recipient in recipients {
+        let Some((_, domain)) = recipient.rsplit_once('@') else {
+            continue;
+        };
+        let domain = domain.trim().to_ascii_lowercase();
+        if domain.is_empty() {
+            continue;
+        }
+        if let Some((_, group)) = groups.iter_mut().find(|(name, _)| name == &domain) {
+            group.push(recipient.clone());
+        } else {
+            groups.push((domain, vec![recipient.clone()]));
+        }
+    }
+    groups
 }
 
 fn is_local(email: &str, domain: &str) -> bool {

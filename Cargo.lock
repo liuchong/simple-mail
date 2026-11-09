@@ -803,6 +803,7 @@ dependencies = [
  "redis",
  "regex",
  "reqwest",
+ "ring",
  "rmcp",
  "rustls-pemfile",
  "schemars",

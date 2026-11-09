@@ -9,7 +9,7 @@ use tracing::{info, warn};
 
 use crate::mail_view;
 use crate::outbound::{self, Envelope, Hop};
-use crate::{archive, is_domain_match, secret_matches, Config, PrefixedTcp};
+use crate::{archive, Config, PrefixedTcp};
 
 struct Session {
     config: Config,
@@ -24,10 +24,22 @@ struct Command {
     args: Vec<String>,
 }
 
+#[derive(Clone)]
 enum Action {
     Keep,
     Discard,
     Redirect(String),
+    FileInto(String),
+    When {
+        name: String,
+        needle: String,
+        body: Vec<Action>,
+    },
+}
+
+pub struct Filing {
+    pub inbox: bool,
+    pub folder: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -58,34 +70,59 @@ pub async fn serve(
     Ok(())
 }
 
-pub async fn keeps_message(
+pub async fn filing(
     conn: &mut redis::aio::MultiplexedConnection,
     config: &Config,
     recipient: &str,
     mail_from: &str,
     raw: &[u8],
-) -> Result<bool> {
+) -> Result<Filing> {
+    let kept = Filing {
+        inbox: true,
+        folder: None,
+    };
     let Some(script) = archive::active_script(conn, recipient).await? else {
-        return Ok(true);
+        return Ok(kept);
     };
     let Ok(actions) = check_script(&script) else {
-        return Ok(true);
+        return Ok(kept);
     };
-    let mut keep = false;
+    let actions = evaluate(&actions, raw);
+    let mut inbox = false;
     let mut cancel = false;
+    let mut folder = None;
     for action in actions {
         match action {
-            Action::Keep => keep = true,
+            Action::Keep => inbox = true,
             Action::Discard => cancel = true,
             Action::Redirect(address) => {
                 cancel = true;
                 if redirect(config, mail_from, &address, raw).await.is_err() {
-                    keep = true;
+                    inbox = true;
                 }
             }
+            Action::FileInto(name) => {
+                cancel = true;
+                let Some(canonical) = archive::canonical_folder(&name) else {
+                    inbox = true;
+                    continue;
+                };
+                if canonical == "INBOX" {
+                    inbox = true;
+                    continue;
+                }
+                if !archive::folder_exists(conn, recipient, &canonical).await? {
+                    archive::create_folder(conn, recipient, &canonical).await?;
+                }
+                folder = Some(canonical);
+            }
+            Action::When { .. } => {}
         }
     }
-    Ok(keep || !cancel)
+    if !inbox && !cancel && folder.is_none() {
+        inbox = true;
+    }
+    Ok(Filing { inbox, folder })
 }
 
 async fn redirect(config: &Config, mail_from: &str, recipient: &str, raw: &[u8]) -> Result<()> {
@@ -245,7 +282,7 @@ impl Session {
         W: AsyncWrite + Unpin,
     {
         send(writer, "\"IMPLEMENTATION\" \"simple-mail\"\r\n").await?;
-        send(writer, "\"SIEVE\" \"keep discard redirect\"\r\n").await?;
+        send(writer, "\"SIEVE\" \"keep discard redirect fileinto\"\r\n").await?;
         if !self.encrypted && self.config.tls.is_some() {
             send(writer, "\"STARTTLS\"\r\n").await?;
         }
@@ -291,14 +328,14 @@ impl Session {
             return self.no(writer, "authentication failed").await;
         };
         let email = username.trim().to_lowercase();
-        let accepted = self
-            .config
-            .mailbox_password
-            .as_deref()
-            .is_some_and(|expected| {
-                is_domain_match(&email, &self.config.domain)
-                    && secret_matches(password.as_bytes(), expected)
-            });
+        let accepted = crate::password_accepted(
+            &mut self.redis,
+            &self.config.domain,
+            self.config.mailbox_password.as_deref(),
+            &email,
+            password.as_bytes(),
+        )
+        .await?;
         if !accepted {
             return self.no(writer, "authentication failed").await;
         }
@@ -447,39 +484,126 @@ fn plain_credentials(encoded: &str) -> Option<(String, String)> {
 fn check_script(script: &str) -> Result<Vec<Action>, String> {
     let cleaned = strip_comments(script);
     let mut chars = cleaned.chars().peekable();
+    parse_actions(&mut chars, false)
+}
+
+fn parse_actions(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    nested: bool,
+) -> Result<Vec<Action>, String> {
     let mut actions = Vec::new();
     loop {
-        skip_space(&mut chars);
-        if chars.peek().is_none() {
-            break;
+        skip_space(chars);
+        match chars.peek() {
+            None => {
+                if nested {
+                    return Err("block is not closed".into());
+                }
+                break;
+            }
+            Some('}') => {
+                if !nested {
+                    return Err("script is not valid".into());
+                }
+                chars.next();
+                break;
+            }
+            _ => {}
         }
-        let word = read_word(&mut chars);
+        let word = read_word(chars);
         if word.is_empty() {
             return Err("script is not valid".into());
         }
         match word.to_ascii_lowercase().as_str() {
             "keep" => {
-                expect_semicolon(&mut chars, "keep")?;
+                expect_semicolon(chars, "keep")?;
                 actions.push(Action::Keep);
             }
             "discard" => {
-                expect_semicolon(&mut chars, "discard")?;
+                expect_semicolon(chars, "discard")?;
                 actions.push(Action::Discard);
             }
             "redirect" => {
-                skip_space(&mut chars);
-                let address = read_string(&mut chars)
-                    .ok_or_else(|| "redirect needs an address".to_string())?;
-                expect_semicolon(&mut chars, "redirect")?;
+                skip_space(chars);
+                let address =
+                    read_string(chars).ok_or_else(|| "redirect needs an address".to_string())?;
+                expect_semicolon(chars, "redirect")?;
                 if !address.contains('@') || address.contains([' ', '\r', '\n', '\0']) {
                     return Err("redirect address is not valid".into());
                 }
                 actions.push(Action::Redirect(address));
             }
+            "fileinto" => {
+                skip_space(chars);
+                let name =
+                    read_string(chars).ok_or_else(|| "fileinto needs a folder".to_string())?;
+                expect_semicolon(chars, "fileinto")?;
+                if archive::canonical_folder(&name).is_none() {
+                    return Err("folder name is not usable".into());
+                }
+                actions.push(Action::FileInto(name));
+            }
+            "if" => {
+                if nested {
+                    return Err("nested condition is not supported".into());
+                }
+                skip_space(chars);
+                let test = read_word(chars);
+                if !test.eq_ignore_ascii_case("header") {
+                    return Err("only a header test is supported".into());
+                }
+                skip_space(chars);
+                let operator = read_word(chars);
+                if operator != ":contains" {
+                    return Err("only :contains is supported".into());
+                }
+                skip_space(chars);
+                let name =
+                    read_string(chars).ok_or_else(|| "header test needs a name".to_string())?;
+                skip_space(chars);
+                let needle =
+                    read_string(chars).ok_or_else(|| "header test needs a value".to_string())?;
+                skip_space(chars);
+                if chars.next() != Some('{') {
+                    return Err("condition needs a block".into());
+                }
+                let body = parse_actions(chars, true)?;
+                actions.push(Action::When { name, needle, body });
+            }
             other => return Err(format!("{other} is not supported")),
         }
     }
     Ok(actions)
+}
+
+fn evaluate(actions: &[Action], raw: &[u8]) -> Vec<Action> {
+    let mut chosen = Vec::new();
+    for action in actions {
+        match action {
+            Action::When { name, needle, body } => {
+                if header_contains(raw, name, needle) {
+                    chosen.extend(evaluate(body, raw));
+                }
+            }
+            other => chosen.push(other.clone()),
+        }
+    }
+    chosen
+}
+
+fn header_contains(raw: &[u8], name: &str, needle: &str) -> bool {
+    let text = String::from_utf8_lossy(raw);
+    let header = text.split("\r\n\r\n").next().unwrap_or(&text);
+    let needle = needle.to_ascii_lowercase();
+    for line in header.split("\r\n") {
+        let Some((left, right)) = line.split_once(':') else {
+            continue;
+        };
+        if left.trim().eq_ignore_ascii_case(name) && right.to_ascii_lowercase().contains(&needle) {
+            return true;
+        }
+    }
+    false
 }
 
 fn expect_semicolon(
@@ -502,7 +626,7 @@ fn skip_space(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
 
 fn read_word(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
     let mut word = String::new();
-    while matches!(chars.peek(), Some(ch) if ch.is_ascii_alphanumeric()) {
+    while matches!(chars.peek(), Some(ch) if ch.is_ascii_alphanumeric() || *ch == ':') {
         if let Some(ch) = chars.next() {
             word.push(ch);
         }

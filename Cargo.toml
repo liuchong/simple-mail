@@ -23,6 +23,7 @@ rmcp = { version = "2.2.0", features = ["server", "macros", "transport-streamabl
 schemars = "1.2.1"
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
 rustls-pemfile = "2"
+ring = "0.17.14"
 
 [features]
 default = []

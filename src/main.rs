@@ -46,6 +46,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, info, warn};
 
 mod archive;
+mod dkim;
 mod imap;
 mod inbox;
 mod jmap;
@@ -54,6 +55,7 @@ mod mailbox;
 mod mdn;
 mod outbound;
 mod pop3;
+mod queue;
 mod sieve;
 
 const SMTP_MAX_MESSAGE_BYTES: u64 = 52_428_800;
@@ -89,6 +91,10 @@ struct Config {
     outbound_smarthost: Option<SocketAddr>,
     outbound_tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
     mailbox_password: Option<String>,
+    dkim_selector: Option<String>,
+    dkim_domain: Option<String>,
+    dkim_private_key: Option<Vec<u8>>,
+    quota_max_bytes: u64,
 }
 
 impl Config {
@@ -174,6 +180,24 @@ impl Config {
             },
             mailbox_password: match env::var("MAILBOX_PASSWORD") {
                 Ok(value) if !value.is_empty() => Some(value),
+                _ => None,
+            },
+            dkim_selector: match env::var("DKIM_SELECTOR") {
+                Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+                _ => None,
+            },
+            dkim_domain: match env::var("DKIM_DOMAIN") {
+                Ok(value) if !value.trim().is_empty() => Some(value.trim().to_string()),
+                _ => None,
+            },
+            quota_max_bytes: env::var("QUOTA_MAX_BYTES")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(0),
+            dkim_private_key: match env::var("DKIM_PRIVATE_KEY_FILE") {
+                Ok(value) if !value.trim().is_empty() => {
+                    Some(std::fs::read(value.trim()).context("failed to read DKIM private key")?)
+                }
                 _ => None,
             },
         })
@@ -519,7 +543,7 @@ impl SmtpSession {
                     } else {
                         initial.to_string()
                     };
-                    if self.config.mailbox_password.is_none() || !self.accept_plain_auth(&encoded) {
+                    if !self.accept_plain_auth(&encoded).await? {
                         self.reply(
                             &mut writer,
                             "535 5.7.8 Authentication credentials invalid\r\n",
@@ -811,34 +835,36 @@ impl SmtpSession {
         is_domain_match(addr, &self.config.domain)
     }
 
-    fn accept_plain_auth(&mut self, encoded: &str) -> bool {
-        let Some(expected) = self.config.mailbox_password.as_deref() else {
-            return false;
-        };
+    async fn accept_plain_auth(&mut self, encoded: &str) -> Result<bool> {
         let Some(raw) = mail_view::base64_decode(encoded) else {
-            return false;
+            return Ok(false);
         };
         let mut parts = raw.split(|byte| *byte == 0);
         let _authzid = parts.next();
         let (Some(username), Some(password)) = (parts.next(), parts.next()) else {
-            return false;
+            return Ok(false);
         };
         if parts.next().is_some() {
-            return false;
+            return Ok(false);
         }
         let Ok(username) = std::str::from_utf8(username) else {
-            return false;
+            return Ok(false);
         };
-        if username.is_empty()
-            || !username.contains('@')
-            || !self.is_our_domain(username)
-            || !secret_matches(password, expected)
-        {
-            return false;
+        let mut conn = self.redis.clone();
+        let accepted = password_accepted(
+            &mut conn,
+            &self.config.domain,
+            self.config.mailbox_password.as_deref(),
+            username,
+            password,
+        )
+        .await?;
+        if !accepted {
+            return Ok(false);
         }
         self.authenticated = Some(username.to_ascii_lowercase());
         info!(user = %username, "submission authenticated");
-        true
+        Ok(true)
     }
 
     async fn deliver_submitted(&self, data: &[u8]) -> Result<Vec<(String, bool)>> {
@@ -861,26 +887,58 @@ impl SmtpSession {
     }
 
     async fn relay_foreign(&self, data: &[u8], recipients: &[String]) -> Result<()> {
-        let domain = recipients
-            .first()
-            .and_then(|recipient| recipient.rsplit_once('@'))
-            .map(|(_, domain)| domain.to_string())
-            .context("recipient has no domain")?;
-        let target = outbound::resolve_submit_host(self.config.outbound_smarthost, &domain).await?;
-        let hop = outbound::Hop {
-            addr: target.addr,
-            name: target.host,
-            tls: self.config.outbound_tls.clone(),
+        let signed = match (&self.config.dkim_selector, &self.config.dkim_private_key) {
+            (Some(selector), Some(key)) if !selector.is_empty() && !key.is_empty() => {
+                let domain = self
+                    .config
+                    .dkim_domain
+                    .as_deref()
+                    .unwrap_or(&self.config.domain);
+                dkim::sign(domain, selector, key, data)?
+            }
+            _ => data.to_vec(),
         };
-        outbound::submit(
-            &hop,
-            &outbound::Envelope {
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for recipient in recipients {
+            let Some((_, domain)) = recipient.rsplit_once('@') else {
+                continue;
+            };
+            let domain = domain.trim().to_ascii_lowercase();
+            if let Some((_, group)) = groups.iter_mut().find(|(name, _)| name == &domain) {
+                group.push(recipient.clone());
+            } else {
+                groups.push((domain, vec![recipient.clone()]));
+            }
+        }
+        for (domain, group) in groups {
+            let envelope = outbound::Envelope {
                 mail_from: self.mail_from.clone().unwrap_or_default(),
-                recipients: recipients.to_vec(),
-            },
-            data,
-        )
-        .await?;
+                recipients: group.clone(),
+            };
+            match outbound::deliver_domain(
+                self.config.outbound_smarthost,
+                self.config.outbound_tls.clone(),
+                &domain,
+                &envelope,
+                &signed,
+            )
+            .await
+            {
+                Ok(()) => {}
+                Err(err) if outbound::is_temporary(&err) => {
+                    let mut conn = self.redis.clone();
+                    queue::enqueue(
+                        &mut conn,
+                        envelope.mail_from.as_str(),
+                        &group,
+                        &domain,
+                        &signed,
+                    )
+                    .await?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
         Ok(())
     }
 
@@ -891,17 +949,32 @@ impl SmtpSession {
             .any(|item| item.eq_ignore_ascii_case(recipient))
     }
 
-    async fn archived_recipients(&self, accepted: &[String], data: &[u8]) -> Vec<String> {
+    async fn archived_recipients(
+        &self,
+        accepted: &[String],
+        data: &[u8],
+    ) -> (Vec<String>, std::collections::BTreeMap<String, Vec<String>>) {
         let mut conn = self.redis.clone();
         let mail_from = self.mail_from.as_deref().unwrap_or("");
-        let mut kept = Vec::new();
+        let mut inbox = Vec::new();
+        let mut folders = std::collections::BTreeMap::new();
         for recipient in accepted {
-            match sieve::keeps_message(&mut conn, &self.config, recipient, mail_from, data).await {
-                Ok(false) => {}
-                Ok(true) | Err(_) => kept.push(recipient.clone()),
+            match sieve::filing(&mut conn, &self.config, recipient, mail_from, data).await {
+                Ok(filing) => {
+                    if filing.inbox {
+                        inbox.push(recipient.clone());
+                    }
+                    if let Some(folder) = filing.folder {
+                        folders
+                            .entry(folder)
+                            .or_insert_with(Vec::new)
+                            .push(recipient.clone());
+                    }
+                }
+                Err(_) => inbox.push(recipient.clone()),
             }
         }
-        kept
+        (inbox, folders)
     }
 
     async fn process_data(&self, data: &[u8]) -> Result<Vec<(String, bool)>> {
@@ -919,6 +992,27 @@ impl SmtpSession {
             .iter()
             .filter(|recipient| !self.delivery_refused(recipient))
             .cloned()
+            .collect();
+        let mut over_quota = Vec::new();
+        if self.config.quota_max_bytes > 0 {
+            let mut conn = self.redis.clone();
+            for recipient in &accepted {
+                if !archive::quota_fits(
+                    &mut conn,
+                    recipient,
+                    data.len() as u64,
+                    self.config.quota_max_bytes,
+                    self.config.archive_max_messages as isize,
+                )
+                .await?
+                {
+                    over_quota.push(recipient.clone());
+                }
+            }
+        }
+        let accepted: Vec<String> = accepted
+            .into_iter()
+            .filter(|recipient| !over_quota.iter().any(|item| item == recipient))
             .collect();
 
         if accepted.first() == Some(&primary) {
@@ -939,8 +1033,14 @@ impl SmtpSession {
             self.archive_email(&primary, data).await?;
         }
 
-        let archived = self.archived_recipients(&accepted, data).await;
-        if !archived.is_empty() {
+        let (archived, folders) = self.archived_recipients(&accepted, data).await;
+        if !archived.is_empty() || !folders.is_empty() {
+            let mut filed = archived.clone();
+            if filed.is_empty() {
+                for recipients in folders.values() {
+                    filed.extend(recipients.clone());
+                }
+            }
             let document = mail_view::inspect_parsed(&parsed);
             let id = uuid::Uuid::new_v4().to_string();
             let received_at = Utc::now().to_rfc3339();
@@ -949,7 +1049,7 @@ impl SmtpSession {
                 received_at,
                 data.len() as u64,
                 self.mail_from.clone().unwrap_or_default(),
-                archived.clone(),
+                filed.clone(),
                 self.peer.to_string(),
                 &document,
             );
@@ -960,7 +1060,7 @@ impl SmtpSession {
                 .recipients
                 .iter()
                 .filter(|item| {
-                    archived
+                    filed
                         .iter()
                         .any(|recipient| recipient.eq_ignore_ascii_case(&item.recipient))
                 })
@@ -968,21 +1068,35 @@ impl SmtpSession {
                 .collect();
             meta.require_tls = self.dsn.require_tls;
             let mut conn = self.redis.clone();
-            archive::record_message(
-                &mut conn,
-                self.config.archive_ttl as i64,
-                self.config.archive_max_messages as isize,
-                &id,
-                data,
-                &meta,
-                &archived,
-            )
-            .await?;
+            if !archived.is_empty() {
+                archive::record_message(
+                    &mut conn,
+                    self.config.archive_ttl as i64,
+                    self.config.archive_max_messages as isize,
+                    &id,
+                    data,
+                    &meta,
+                    &archived,
+                )
+                .await?;
+            }
+            for (folder, recipients) in &folders {
+                archive::record_in_folder(
+                    &mut conn,
+                    self.config.archive_ttl as i64,
+                    self.config.archive_max_messages as isize,
+                    data,
+                    &meta,
+                    recipients,
+                    folder,
+                )
+                .await?;
+            }
             info!(
                 id = %id,
                 to = %primary,
                 bytes = data.len(),
-                recipients = archived.len(),
+                recipients = filed.len(),
                 "Message archived"
             );
         }
@@ -990,7 +1104,8 @@ impl SmtpSession {
         Ok(recipients
             .into_iter()
             .map(|recipient| {
-                let ok = !self.delivery_refused(&recipient);
+                let ok = !self.delivery_refused(&recipient)
+                    && !over_quota.iter().any(|item| item == &recipient);
                 (recipient, ok)
             })
             .collect())
@@ -1574,6 +1689,29 @@ fn split_command(cmd: &str) -> (String, &str) {
     }
 }
 
+async fn password_accepted(
+    conn: &mut redis::aio::MultiplexedConnection,
+    domain: &str,
+    configured: Option<&str>,
+    username: &str,
+    password: &[u8],
+) -> Result<bool> {
+    let username = username.trim();
+    let Some((local, _)) = username.split_once('@') else {
+        return Ok(false);
+    };
+    if local.is_empty()
+        || !is_domain_match(username, domain)
+        || username.contains([' ', '\r', '\n', '\0'])
+    {
+        return Ok(false);
+    }
+    if let Some(stored) = archive::password_for(conn, username).await? {
+        return Ok(secret_matches(password, &stored));
+    }
+    Ok(configured.is_some_and(|expected| secret_matches(password, expected)))
+}
+
 fn secret_matches(provided: &[u8], expected: &str) -> bool {
     let expected = expected.as_bytes();
     let mut diff = provided.len() ^ expected.len();
@@ -1854,6 +1992,10 @@ struct MailSendResponse {
         description = "True when this call returned the first result and did not send again."
     )]
     duplicate: bool,
+    #[schemars(
+        description = "True when the recipient server asked for a later retry and the message is queued."
+    )]
+    queued: bool,
 }
 
 #[derive(Clone, Deserialize, JsonSchema)]
@@ -2261,6 +2403,10 @@ fn mail_delivery(state: &ApiState) -> mailbox::Delivery {
         max_messages: state.config.archive_max_messages as isize,
         smarthost: state.config.outbound_smarthost,
         tls: state.config.outbound_tls.clone(),
+        dkim_selector: state.config.dkim_selector.clone(),
+        dkim_domain: state.config.dkim_domain.clone(),
+        dkim_private_key: state.config.dkim_private_key.clone(),
+        quota_max_bytes: state.config.quota_max_bytes,
     }
 }
 
@@ -2741,11 +2887,14 @@ impl MailTools {
             id: sent.id,
             message: if sent.duplicate {
                 "already sent".to_string()
+            } else if sent.queued {
+                "queued".to_string()
             } else {
                 "sent".to_string()
             },
             digest: sent.digest,
             duplicate: sent.duplicate,
+            queued: sent.queued,
         }))
     }
 
@@ -3058,6 +3207,22 @@ async fn main() -> Result<()> {
     // Redis 连接
     let redis_client = redis::Client::open(config.redis_url.as_str())?;
     let redis_conn = redis_client.get_multiplexed_tokio_connection().await?;
+    {
+        let mut worker_redis = redis_conn.clone();
+        let worker = queue::Pump {
+            smarthost: config.outbound_smarthost,
+            tls: config.outbound_tls.clone(),
+            reporting_domain: config.domain.clone(),
+        };
+        tokio::spawn(async move {
+            loop {
+                if let Err(error) = queue::pump(&mut worker_redis, &worker).await {
+                    error!(error = %error, "outbound queue");
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+    }
 
     // 验证码匹配模式
     let code_patterns = Arc::new(vec![
@@ -3976,6 +4141,10 @@ mod tests {
             max_messages: config.archive_max_messages as isize,
             smarthost: Some(relay),
             tls: None,
+            dkim_selector: None,
+            dkim_domain: None,
+            dkim_private_key: None,
+            quota_max_bytes: 0,
         };
         mailbox::submit(
             &mut conn,
@@ -4287,6 +4456,10 @@ mod tests {
             outbound_smarthost: None,
             outbound_tls: None,
             mailbox_password: None,
+            dkim_selector: None,
+            dkim_domain: None,
+            dkim_private_key: None,
+            quota_max_bytes: 0,
         }
     }
 
@@ -5720,6 +5893,10 @@ mod tests {
             max_messages: config.archive_max_messages as isize,
             smarthost: None,
             tls: None,
+            dkim_selector: None,
+            dkim_domain: None,
+            dkim_private_key: None,
+            quota_max_bytes: 0,
         };
         let sent_id = mailbox::submit(
             &mut conn,
@@ -5730,6 +5907,7 @@ mod tests {
         )
         .await
         .expect("local submit")
+        .id
         .expect("local submit returns an id");
         let message = app
             .oneshot(
@@ -5785,7 +5963,8 @@ mod tests {
         )
         .await
         .expect("foreign submit");
-        assert!(foreign_id.is_none());
+        assert!(foreign_id.id.is_none());
+        assert!(!foreign_id.queued);
         assert_eq!(received.lock().unwrap().as_slice(), foreign_raw.as_slice());
     }
 
@@ -5972,7 +6151,10 @@ mod tests {
                     .header("content-type", "application/json")
                     .header("authorization", "Bearer test-token")
                     .body(Body::from(
-                        r#"{"from":"sender@box.test","to":"user@other.test","subject":"Foreign","text":"foreign body"}"#,
+                        r#"{"from":"sender@box.test","to":"user@other.test","subject":"Foreign","text":"foreign body"}"#.replace(
+                            "foreign body",
+                            &format!("foreign body {}", uuid::Uuid::new_v4().simple()),
+                        ),
                     ))
                     .unwrap(),
             )
@@ -6050,6 +6232,130 @@ mod tests {
         .await;
         assert_eq!(pending.0, StatusCode::CONFLICT);
         assert_eq!(pending.1["message"], "这封邮件正在发送");
+    }
+
+    #[tokio::test]
+    async fn delivery_queue_retries_a_temporary_rejection_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay = listener.local_addr().unwrap();
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let attempt = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut reader = tokio::io::BufReader::new(reader);
+                    let _ = writer.write_all(b"220 ready\r\n").await;
+                    let mut line = String::new();
+                    let _ = reader.read_line(&mut line).await;
+                    let _ = writer.write_all(b"250 EHLO\r\n").await;
+                    line.clear();
+                    let _ = reader.read_line(&mut line).await;
+                    let _ = writer.write_all(b"250 MAIL\r\n").await;
+                    line.clear();
+                    let _ = reader.read_line(&mut line).await;
+                    if attempt == 0 {
+                        let _ = writer.write_all(b"450 4.7.1 try later\r\n").await;
+                        return;
+                    }
+                    let _ = writer.write_all(b"250 RCPT\r\n").await;
+                    line.clear();
+                    let _ = reader.read_line(&mut line).await;
+                    let _ = writer.write_all(b"354 Go\r\n").await;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.trim() == "."
+                        {
+                            break;
+                        }
+                    }
+                    let _ = writer.write_all(b"250 queued\r\n").await;
+                });
+            }
+        });
+        let mut config = test_config(50);
+        config.outbound_smarthost = Some(relay);
+        let state = Arc::new(ApiState {
+            config,
+            redis: test_redis().await,
+            stats: Arc::new(Stats::default()),
+        });
+        let app = Router::new()
+            .merge(inbox::routes())
+            .with_state(state.clone());
+        let local = format!("queue-{}@other.test", uuid::Uuid::new_v4().simple());
+        let body = format!(
+            r#"{{"from":"sender@box.test","to":"{local}","subject":"Queue","text":"later"}}"#
+        );
+        let first = post_plain_send(app.clone(), &body).await;
+        assert_eq!(first.0, StatusCode::OK, "{:?}", first.1);
+        assert_eq!(first.1["queued"], true);
+        let second = post_plain_send(app, &body).await;
+        assert_eq!(second.1["duplicate"], true);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let mut conn = state.redis.clone();
+        let ids: Vec<String> = redis::cmd("ZRANGE")
+            .arg("simple:mail:queue")
+            .arg(0)
+            .arg(-1)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(ids.len(), 1);
+        queue::make_due(&mut conn, &ids[0]).await.unwrap();
+        queue::pump(
+            &mut conn,
+            &queue::Pump {
+                smarthost: Some(relay),
+                tls: None,
+                reporting_domain: "box.test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(queue::pending(&mut conn).await.unwrap(), 0);
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn archive_without_ttl_does_not_expire() {
+        let mut conn = test_redis().await;
+        let id = format!("keep-{}", uuid::Uuid::new_v4().simple());
+        let email = format!("{id}@box.test");
+        let meta = archive::MessageMeta {
+            id: id.clone(),
+            received_at: "2026-11-09T00:00:00Z".into(),
+            size: 3,
+            mail_from: "sender@box.test".into(),
+            rcpt_to: vec![email.clone()],
+            peer: "submission".into(),
+            subject: "Keep".into(),
+            from: "sender@box.test".into(),
+            date: String::new(),
+            has_attachment: false,
+            content_type: "text/plain".into(),
+            preview: "raw".into(),
+            envelope_id: None,
+            ret: None,
+            recipient_dsn: Vec::new(),
+            require_tls: false,
+            flags: Vec::new(),
+            uid: 0,
+            mdn_sent: false,
+        };
+        archive::record_message(&mut conn, 0, 10, &id, b"raw", &meta, &[email])
+            .await
+            .unwrap();
+        let ttl: i64 = redis::cmd("TTL")
+            .arg(archive::message_key(&id))
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(ttl, -1);
     }
 
     async fn post_plain_send(app: Router, body: &str) -> (StatusCode, serde_json::Value) {
@@ -6146,7 +6452,10 @@ mod tests {
                     .header("content-type", "application/json")
                     .header("authorization", "Bearer test-token")
                     .body(Body::from(
-                        r#"{"from":"sender@box.test","to":"user@localhost","subject":"Trusted","text":"trusted body"}"#,
+                        r#"{"from":"sender@box.test","to":"user@localhost","subject":"Trusted","text":"trusted body"}"#.replace(
+                            "trusted body",
+                            &format!("trusted body {}", uuid::Uuid::new_v4().simple()),
+                        ),
                     ))
                     .unwrap(),
             )
@@ -6264,7 +6573,7 @@ mod tests {
         assert!(listed.contains("INBOX"), "{listed}");
         assert!(!listed.to_ascii_uppercase().contains("SENT"), "{listed}");
         let created = imap_exchange(&mut writer, &mut reader, "A8", "CREATE Sent").await;
-        assert!(created.starts_with("A8 NO"), "{created}");
+        assert!(created.starts_with("A8 OK"), "{created}");
         let examined = imap_exchange(&mut writer, &mut reader, "A9", "EXAMINE INBOX").await;
         assert!(examined.contains("READ-ONLY"), "{examined}");
         let refused =
@@ -6336,10 +6645,97 @@ mod tests {
         let again = mailbox::list(&mut redis, &local, 50).await.unwrap();
         assert_eq!(again.len(), 1, "{again:?}");
         let copied = imap_exchange(&mut writer, &mut reader, "A22", "COPY 1 Sent").await;
-        assert!(copied.starts_with("A22 NO"), "{copied}");
-        let idle = imap_exchange(&mut writer, &mut reader, "A23", "NOOP").await;
-        assert!(idle.starts_with("A23 OK"), "{idle}");
-        let _ = imap_exchange(&mut writer, &mut reader, "A24", "LOGOUT").await;
+        assert!(copied.starts_with("A22 OK"), "{copied}");
+        let sent = imap_exchange(&mut writer, &mut reader, "A23", "SELECT Sent").await;
+        assert!(sent.contains("1 EXISTS"), "{sent}");
+        let idle = imap_exchange(&mut writer, &mut reader, "A24", "NOOP").await;
+        assert!(idle.starts_with("A24 OK"), "{idle}");
+        let _ = imap_exchange(&mut writer, &mut reader, "A25", "LOGOUT").await;
+    }
+
+    #[tokio::test]
+    async fn imap_folder_can_be_selected_and_idle_sees_new_mail() {
+        let (server_tls, client_tls) = test_tls_pair();
+        let mut config = test_config(50);
+        config.tls = Some(server_tls);
+        config.mailbox_password = Some("mailbox-secret".into());
+        let local = format!("idle-{}@box.test", uuid::Uuid::new_v4().simple());
+        let (mut reader, mut writer) = connect_imap(config).await;
+        let greeting = imap_line(&mut reader).await;
+        assert!(greeting.starts_with("* OK"), "{greeting}");
+        let ready = imap_exchange(&mut writer, &mut reader, "B1", "STARTTLS").await;
+        assert!(ready.starts_with("B1 OK"), "{ready}");
+        let raw_reader = reader.into_inner();
+        let tcp = raw_reader.reunite(writer).unwrap();
+        let connector = tokio_rustls::TlsConnector::from(client_tls);
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let tls = connector.connect(name, tcp).await.unwrap();
+        let (tls_reader, mut writer) = tokio::io::split(tls);
+        let mut reader = BufReader::new(tls_reader);
+        let authed = imap_exchange(
+            &mut writer,
+            &mut reader,
+            "B2",
+            &format!("LOGIN {local} mailbox-secret"),
+        )
+        .await;
+        assert!(authed.starts_with("B2 OK"), "{authed}");
+        let created = imap_exchange(&mut writer, &mut reader, "B3", "CREATE Work").await;
+        assert!(created.starts_with("B3 OK"), "{created}");
+        let listed = imap_exchange(&mut writer, &mut reader, "B4", "LIST \"\" \"*\"").await;
+        assert!(listed.contains("work"), "{listed}");
+        let missing = imap_exchange(&mut writer, &mut reader, "B5", "SELECT Missing").await;
+        assert!(missing.starts_with("B5 NO"), "{missing}");
+        let empty = imap_exchange(&mut writer, &mut reader, "B6", "SELECT Work").await;
+        assert!(empty.contains("0 EXISTS"), "{empty}");
+        let closed = imap_exchange(&mut writer, &mut reader, "B7", "CLOSE").await;
+        assert!(closed.starts_with("B7 OK"), "{closed}");
+        let inbox = imap_exchange(&mut writer, &mut reader, "B8", "SELECT INBOX").await;
+        assert!(inbox.contains("B8 OK"), "{inbox}");
+        writer.write_all(b"B9 IDLE\r\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let plus = imap_line(&mut reader).await;
+        assert!(plus.starts_with('+'), "{plus}");
+        let raw = format!("From: Sender <sender@example.com>\r\nTo: {local}\r\nSubject: Ping\r\n\r\nhello idle\r\n");
+        let document = mail_view::inspect(raw.as_bytes()).unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let meta = archive::MessageMeta::from_document(
+            id.clone(),
+            chrono::Utc::now().to_rfc3339(),
+            raw.len() as u64,
+            "sender@example.com".into(),
+            vec![local.clone()],
+            "test".into(),
+            &document,
+        );
+        let mut redis = test_redis().await;
+        archive::record_message(
+            &mut redis,
+            60,
+            50,
+            &id,
+            raw.as_bytes(),
+            &meta,
+            std::slice::from_ref(&local),
+        )
+        .await
+        .unwrap();
+        let arrived = imap_line(&mut reader).await;
+        assert!(arrived.contains("EXISTS"), "{arrived}");
+        writer.write_all(b"DONE\r\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let done = imap_until_tag(&mut reader, "B9").await;
+        assert!(done.contains("B9 OK"), "{done}");
+        let copied = imap_exchange(&mut writer, &mut reader, "B10", "COPY 1 Work").await;
+        assert!(copied.starts_with("B10 OK"), "{copied}");
+        let work = imap_exchange(&mut writer, &mut reader, "B11", "SELECT Work").await;
+        assert!(work.contains("1 EXISTS"), "{work}");
+        let body = imap_exchange(&mut writer, &mut reader, "B12", "FETCH 1 (BODY.PEEK[])").await;
+        assert!(body.contains("hello idle"), "{body}");
+        let removed = imap_exchange(&mut writer, &mut reader, "B13", "DELETE Work").await;
+        assert!(removed.starts_with("B13 OK"), "{removed}");
+        let gone = imap_exchange(&mut writer, &mut reader, "B14", "SELECT Work").await;
+        assert!(gone.starts_with("B14 NO"), "{gone}");
     }
 
     async fn connect_imap(config: Config) -> (BufReader<OwnedReadHalf>, OwnedWriteHalf) {
@@ -7109,7 +7505,7 @@ mod tests {
         assert!(greeting.contains("discard"), "{greeting}");
         assert!(greeting.contains("redirect"), "{greeting}");
         assert!(greeting.contains("STARTTLS"), "{greeting}");
-        assert!(!greeting.contains("fileinto"), "{greeting}");
+        assert!(greeting.contains("fileinto"), "{greeting}");
         assert!(!greeting.contains("SASL"), "{greeting}");
         let early = sieve_command(
             &mut writer,
@@ -7142,7 +7538,7 @@ mod tests {
             "{secure}"
         );
         assert!(!secure.contains("STARTTLS"), "{secure}");
-        assert!(!secure.contains("fileinto"), "{secure}");
+        assert!(secure.contains("fileinto"), "{secure}");
         let wrong = sieve_command(
             &mut writer,
             &mut reader,
@@ -7172,7 +7568,7 @@ mod tests {
             "CHECKSCRIPT \"fileinto \\\"Sent\\\";\"",
         )
         .await;
-        assert!(rejected.starts_with("NO"), "{rejected}");
+        assert!(rejected.starts_with("OK"), "{rejected}");
         let extra = sieve_literal(&mut writer, &mut reader, "PUTSCRIPT \"extra\"", "keep;").await;
         assert!(extra.starts_with("OK"), "{extra}");
         let deleted = sieve_command(&mut writer, &mut reader, "DELETESCRIPT \"extra\"").await;
@@ -7273,6 +7669,122 @@ mod tests {
         token.push(0);
         token.extend(password.as_bytes());
         mail_view::base64_encode(&token)
+    }
+
+    #[tokio::test]
+    async fn sieve_files_a_matching_subject_outside_inbox() {
+        let config = test_config(50);
+        let owner = format!("file-{}@box.test", uuid::Uuid::new_v4().simple());
+        let script = "if header :contains \"Subject\" \"x\" { fileinto \"Work\"; }";
+        let mut redis = test_redis().await;
+        archive::save_script(&mut redis, &owner, "work", script, 60)
+            .await
+            .unwrap();
+        archive::set_active_script(&mut redis, &owner, "work", 60)
+            .await
+            .unwrap();
+        let matched = format!(
+            "From: Sender <sender@example.com>\r\nTo: {owner}\r\nSubject: box x\r\n\r\nfiled\r\n"
+        );
+        deliver_smtp(&config, &matched, std::slice::from_ref(&owner)).await;
+        let inbox = mailbox::list(&mut redis, &owner, 50).await.unwrap();
+        assert!(inbox.is_empty(), "{inbox:?}");
+        let work = archive::list_folder(&mut redis, &owner, "work", 50)
+            .await
+            .unwrap();
+        assert_eq!(work.len(), 1, "{work:?}");
+        assert_eq!(work[0].subject, "box x");
+        let plain = format!(
+            "From: Sender <sender@example.com>\r\nTo: {owner}\r\nSubject: plain\r\n\r\nstay\r\n"
+        );
+        deliver_smtp(&config, &plain, std::slice::from_ref(&owner)).await;
+        let inbox = mailbox::list(&mut redis, &owner, 50).await.unwrap();
+        assert_eq!(inbox.len(), 1, "{inbox:?}");
+        assert_eq!(inbox[0].subject, "plain");
+    }
+
+    #[tokio::test]
+    async fn mailbox_password_overrides_the_shared_secret() {
+        let (server_tls, client_tls) = test_tls_pair();
+        let mut config = test_config(50);
+        config.tls = Some(server_tls);
+        config.mailbox_password = Some("mailbox-secret".into());
+        let local = format!("auth-{}@box.test", uuid::Uuid::new_v4().simple());
+        let state = Arc::new(ApiState {
+            config: config.clone(),
+            redis: test_redis().await,
+            stats: Arc::new(Stats::default()),
+        });
+        let app = Router::new().merge(inbox::routes()).with_state(state);
+        let created = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/mailbox/password")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer test-token")
+                    .body(Body::from(format!(
+                        r#"{{"email":"{local}","password":"personal-secret"}}"#
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::NO_CONTENT);
+        let (mut reader, mut writer) = connect_imap(config).await;
+        let _ = imap_line(&mut reader).await;
+        let ready = imap_exchange(&mut writer, &mut reader, "C1", "STARTTLS").await;
+        assert!(ready.starts_with("C1 OK"), "{ready}");
+        let raw_reader = reader.into_inner();
+        let tcp = raw_reader.reunite(writer).unwrap();
+        let tls = tokio_rustls::TlsConnector::from(client_tls)
+            .connect(
+                tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                tcp,
+            )
+            .await
+            .unwrap();
+        let (tls_reader, mut writer) = tokio::io::split(tls);
+        let mut reader = BufReader::new(tls_reader);
+        let shared = imap_exchange(
+            &mut writer,
+            &mut reader,
+            "C2",
+            &format!("LOGIN {local} mailbox-secret"),
+        )
+        .await;
+        assert!(shared.starts_with("C2 NO"), "{shared}");
+        let personal = imap_exchange(
+            &mut writer,
+            &mut reader,
+            "C3",
+            &format!("LOGIN {local} personal-secret"),
+        )
+        .await;
+        assert!(personal.starts_with("C3 OK"), "{personal}");
+    }
+
+    #[tokio::test]
+    async fn quota_rejects_mail_past_the_byte_cap() {
+        let mut config = test_config(50);
+        let owner = format!("quota-{}@box.test", uuid::Uuid::new_v4().simple());
+        let first = format!(
+            "From: Sender <sender@example.com>\r\nTo: {owner}\r\nSubject: One\r\n\r\nsmall\r\n"
+        );
+        config.quota_max_bytes = first.len() as u64 + 10;
+        deliver_smtp(&config, &first, std::slice::from_ref(&owner)).await;
+        let mut redis = test_redis().await;
+        let stored = mailbox::list(&mut redis, &owner, 50).await.unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        let second = format!(
+            "From: Sender <sender@example.com>\r\nTo: {owner}\r\nSubject: Two\r\n\r\n{}{}\r\n",
+            "y".repeat(40),
+            "z".repeat(40)
+        );
+        deliver_smtp(&config, &second, std::slice::from_ref(&owner)).await;
+        let stored = mailbox::list(&mut redis, &owner, 50).await.unwrap();
+        assert_eq!(stored.len(), 1, "{stored:?}");
+        assert_eq!(stored[0].subject, "One");
     }
 
     async fn deliver_smtp(config: &Config, raw: &str, recipients: &[String]) {

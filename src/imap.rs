@@ -17,6 +17,7 @@ struct Session {
     peer: SocketAddr,
     encrypted: bool,
     user: Option<String>,
+    mailbox: Option<String>,
     read_only: Option<bool>,
 }
 
@@ -51,6 +52,7 @@ pub async fn serve(
         peer,
         encrypted: false,
         user: None,
+        mailbox: None,
         read_only: None,
     };
     let (reader, mut writer) = stream.into_split();
@@ -86,6 +88,7 @@ pub async fn serve_implicit(
         peer,
         encrypted: true,
         user: None,
+        mailbox: None,
         read_only: None,
     };
     let (reader, mut writer) = tokio::io::split(tls);
@@ -126,6 +129,7 @@ impl Session {
         };
         self.encrypted = true;
         self.user = None;
+        self.mailbox = None;
         self.read_only = None;
         let (reader, mut writer) = tokio::io::split(tls);
         let mut reader = BufReader::new(reader);
@@ -250,10 +254,11 @@ impl Session {
             "EXPUNGE" => self.expunge(writer, &tag, true).await,
             "APPEND" => self.append(writer, &command).await,
             "COPY" => self.copy(writer, &command, false).await,
-            "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" => {
-                self.no(writer, &tag, "mailbox operation is not supported")
-                    .await
-            }
+            "CREATE" => self.create_folder(writer, &command).await,
+            "DELETE" => self.delete_folder(writer, &command).await,
+            "RENAME" => self.rename_folder(writer, &command).await,
+            "SUBSCRIBE" | "UNSUBSCRIBE" => self.ok(writer, &tag, "subscription completed").await,
+            "IDLE" => return self.idle(reader, writer, &command).await,
             _ => self.bad(writer, &tag, "command is not recognized").await,
         };
         result?;
@@ -269,7 +274,7 @@ impl Session {
     }
 
     fn capability_text(&self) -> String {
-        let mut names = vec!["IMAP4rev1".to_string()];
+        let mut names = vec!["IMAP4rev1".to_string(), "IDLE".to_string()];
         if !self.encrypted && self.config.tls.is_some() {
             names.push("STARTTLS".to_string());
         }
@@ -382,21 +387,19 @@ impl Session {
         W: AsyncWrite + Unpin,
     {
         let username = username.trim();
-        let local = username.split_once('@').map(|(local, _)| local);
-        let accepted = self
-            .config
-            .mailbox_password
-            .as_deref()
-            .is_some_and(|expected| {
-                local.is_some_and(|local| !local.is_empty())
-                    && crate::is_domain_match(username, &self.config.domain)
-                    && !username.contains([' ', '\r', '\n', '\0'])
-                    && crate::secret_matches(password, expected)
-            });
+        let accepted = crate::password_accepted(
+            &mut self.redis,
+            &self.config.domain,
+            self.config.mailbox_password.as_deref(),
+            username,
+            password,
+        )
+        .await?;
         if !accepted {
             return self.no(writer, tag, "authentication failed").await;
         }
         self.user = Some(username.to_ascii_lowercase());
+        self.mailbox = None;
         self.read_only = None;
         info!(user = %username, "imap authenticated");
         self.ok(writer, tag, "authenticated").await
@@ -415,10 +418,18 @@ impl Session {
         let Some(name) = tokens.first() else {
             return self.bad(writer, &command.tag, "syntax error").await;
         };
-        if !name.eq_ignore_ascii_case("INBOX") {
+        let Some(folder) = archive::canonical_folder(name) else {
+            self.mailbox = None;
+            self.read_only = None;
+            return self.no(writer, &command.tag, "no such mailbox").await;
+        };
+        let email = self.user.clone().context("not authenticated")?;
+        if !archive::folder_exists(&mut self.redis, &email, &folder).await? {
+            self.mailbox = None;
             self.read_only = None;
             return self.no(writer, &command.tag, "no such mailbox").await;
         }
+        self.mailbox = Some(folder);
         let messages = self.messages().await?;
         let next = archive::peek_uid_next(&mut self.redis).await?;
         self.read_only = Some(read_only);
@@ -459,7 +470,7 @@ impl Session {
         }
     }
 
-    async fn list<W>(&self, writer: &mut W, command: &Incoming) -> Result<()>
+    async fn list<W>(&mut self, writer: &mut W, command: &Incoming) -> Result<()>
     where
         W: AsyncWrite + Unpin,
     {
@@ -472,8 +483,11 @@ impl Session {
         if tokens.len() != 2 {
             return self.bad(writer, &command.tag, "syntax error").await;
         }
-        if inbox_matches(&tokens[1]) {
-            send(writer, "* LIST () \"/\" INBOX\r\n").await?;
+        let email = self.user.clone().context("not authenticated")?;
+        for folder in archive::folders(&mut self.redis, &email).await? {
+            if name_matches(&tokens[1], &folder) {
+                send(writer, &format!("* LIST () \"/\" {folder}\r\n")).await?;
+            }
         }
         self.ok(writer, &command.tag, "LIST completed").await
     }
@@ -488,10 +502,23 @@ impl Session {
         let Some(tokens) = parse_tokens(&command.args) else {
             return self.bad(writer, &command.tag, "syntax error").await;
         };
-        if tokens.len() != 2 || !tokens[0].eq_ignore_ascii_case("INBOX") {
+        if tokens.len() != 2 {
+            return self.bad(writer, &command.tag, "syntax error").await;
+        }
+        let Some(folder) = archive::canonical_folder(&tokens[0]) else {
+            return self.no(writer, &command.tag, "no such mailbox").await;
+        };
+        let email = self.user.clone().context("not authenticated")?;
+        if !archive::folder_exists(&mut self.redis, &email, &folder).await? {
             return self.no(writer, &command.tag, "no such mailbox").await;
         }
-        let messages = self.messages().await?;
+        let messages = archive::list_folder(
+            &mut self.redis,
+            &email,
+            &folder,
+            self.config.archive_max_messages as isize,
+        )
+        .await?;
         let unseen = messages
             .iter()
             .filter(|message| !message.flags.iter().any(|flag| flag == "\\Seen"))
@@ -774,6 +801,7 @@ impl Session {
         if self.read_only == Some(false) {
             self.expunge(writer, tag, false).await?;
         }
+        self.mailbox = None;
         self.read_only = None;
         self.ok(writer, tag, "CLOSE completed").await
     }
@@ -789,6 +817,7 @@ impl Session {
             return Ok(());
         };
         let email = self.user.clone().context("not authenticated")?;
+        let folder = self.mailbox.clone().unwrap_or_else(|| "INBOX".to_string());
         let doomed: Vec<usize> = messages
             .iter()
             .enumerate()
@@ -797,13 +826,17 @@ impl Session {
             .rev()
             .collect();
         for index in doomed {
-            mailbox::remove(
-                &mut self.redis,
-                &email,
-                &messages[index].id,
-                self.config.archive_max_messages as isize,
-            )
-            .await?;
+            if folder == "INBOX" {
+                mailbox::remove(
+                    &mut self.redis,
+                    &email,
+                    &messages[index].id,
+                    self.config.archive_max_messages as isize,
+                )
+                .await?;
+            } else {
+                archive::unlink_from(&mut self.redis, &email, &folder, &messages[index].id).await?;
+            }
             if announce {
                 send(writer, &format!("* {} EXPUNGE\r\n", index + 1)).await?;
             }
@@ -832,7 +865,10 @@ impl Session {
         let Some(name) = tokens.first() else {
             return self.bad(writer, &command.tag, "syntax error").await;
         };
-        if !name.eq_ignore_ascii_case("INBOX") {
+        let Some(folder) = archive::canonical_folder(name) else {
+            return self.no(writer, &command.tag, "no such mailbox").await;
+        };
+        if !archive::folder_exists(&mut self.redis, &email, &folder).await? {
             return self.no(writer, &command.tag, "no such mailbox").await;
         }
         let mut flags = Vec::new();
@@ -845,7 +881,18 @@ impl Session {
             return self.no(writer, &command.tag, "unsupported flag").await;
         }
         let delivery = self.delivery();
-        mailbox::append(&mut self.redis, &delivery, &email, raw, &flags).await?;
+        let id = mailbox::append(&mut self.redis, &delivery, &email, raw, &flags).await?;
+        if folder != "INBOX" {
+            archive::unlink_message(&mut self.redis, &email, &id).await?;
+            archive::link_existing(
+                &mut self.redis,
+                &email,
+                &folder,
+                &id,
+                self.config.archive_max_messages as isize,
+            )
+            .await?;
+        }
         self.ok(writer, &command.tag, "APPEND completed").await
     }
 
@@ -862,7 +909,11 @@ impl Session {
         if tokens.len() != 2 {
             return self.bad(writer, &command.tag, "syntax error").await;
         }
-        if !tokens[1].eq_ignore_ascii_case("INBOX") {
+        let Some(folder) = archive::canonical_folder(&tokens[1]) else {
+            return self.no(writer, &command.tag, "no such mailbox").await;
+        };
+        let email = self.user.clone().context("not authenticated")?;
+        if !archive::folder_exists(&mut self.redis, &email, &folder).await? {
             return self.no(writer, &command.tag, "no such mailbox").await;
         }
         let indexes = if by_uid {
@@ -873,26 +924,144 @@ impl Session {
         if indexes.is_empty() {
             return self.no(writer, &command.tag, "no such message").await;
         }
-        let email = self.user.clone().context("not authenticated")?;
-        let delivery = self.delivery();
         for index in indexes {
-            let stored = mailbox::message(
+            archive::link_existing(
                 &mut self.redis,
                 &email,
+                &folder,
                 &messages[index].id,
                 self.config.archive_max_messages as isize,
             )
             .await?;
-            mailbox::append(
-                &mut self.redis,
-                &delivery,
-                &email,
-                &stored.raw,
-                &stored.meta.flags,
-            )
-            .await?;
         }
         self.ok(writer, &command.tag, "COPY completed").await
+    }
+
+    async fn create_folder<W>(&mut self, writer: &mut W, command: &Incoming) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let Some(email) = self.user.clone() else {
+            return self.no(writer, &command.tag, "not authenticated").await;
+        };
+        let Some(name) = parse_tokens(&command.args).and_then(|tokens| tokens.into_iter().next())
+        else {
+            return self.bad(writer, &command.tag, "syntax error").await;
+        };
+        if archive::canonical_folder(&name).is_none() {
+            return self
+                .no(writer, &command.tag, "mailbox name is not allowed")
+                .await;
+        }
+        match archive::create_folder(&mut self.redis, &email, &name).await {
+            Ok(()) => self.ok(writer, &command.tag, "CREATE completed").await,
+            Err(_) => {
+                self.no(writer, &command.tag, "mailbox already exists")
+                    .await
+            }
+        }
+    }
+
+    async fn delete_folder<W>(&mut self, writer: &mut W, command: &Incoming) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let Some(email) = self.user.clone() else {
+            return self.no(writer, &command.tag, "not authenticated").await;
+        };
+        let Some(name) = parse_tokens(&command.args).and_then(|tokens| tokens.into_iter().next())
+        else {
+            return self.bad(writer, &command.tag, "syntax error").await;
+        };
+        let current = self.mailbox.clone();
+        match archive::delete_folder(&mut self.redis, &email, &name).await {
+            Ok(()) => {
+                if current.as_deref() == archive::canonical_folder(&name).as_deref() {
+                    self.mailbox = None;
+                    self.read_only = None;
+                }
+                self.ok(writer, &command.tag, "DELETE completed").await
+            }
+            Err(_) => {
+                self.no(writer, &command.tag, "mailbox cannot be deleted")
+                    .await
+            }
+        }
+    }
+
+    async fn rename_folder<W>(&mut self, writer: &mut W, command: &Incoming) -> Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let Some(email) = self.user.clone() else {
+            return self.no(writer, &command.tag, "not authenticated").await;
+        };
+        let Some(tokens) = parse_tokens(&command.args) else {
+            return self.bad(writer, &command.tag, "syntax error").await;
+        };
+        if tokens.len() != 2 {
+            return self.bad(writer, &command.tag, "syntax error").await;
+        }
+        let previous = self.mailbox.clone();
+        match archive::rename_folder(&mut self.redis, &email, &tokens[0], &tokens[1]).await {
+            Ok(()) => {
+                if previous.as_deref() == archive::canonical_folder(&tokens[0]).as_deref() {
+                    self.mailbox = archive::canonical_folder(&tokens[1]);
+                }
+                self.ok(writer, &command.tag, "RENAME completed").await
+            }
+            Err(_) => {
+                self.no(writer, &command.tag, "mailbox cannot be renamed")
+                    .await
+            }
+        }
+    }
+
+    async fn idle<R, W>(
+        &mut self,
+        reader: &mut R,
+        writer: &mut W,
+        command: &Incoming,
+    ) -> Result<Next>
+    where
+        R: AsyncBufRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        if self.user.is_none() || self.read_only.is_none() {
+            self.no(writer, &command.tag, "no mailbox selected").await?;
+            return Ok(Next::Continue);
+        }
+        if !command.args.trim().is_empty() {
+            self.bad(writer, &command.tag, "syntax error").await?;
+            return Ok(Next::Continue);
+        }
+        let mut incoming = archive::subscribe();
+        send(writer, "+ idling\r\n").await?;
+        let user = self.user.clone().context("not authenticated")?;
+        let folder = self.mailbox.clone().unwrap_or_else(|| "INBOX".to_string());
+        loop {
+            let mut line = String::new();
+            tokio::select! {
+                read = reader.read_line(&mut line) => {
+                    if read.unwrap_or(0) == 0 {
+                        return Ok(Next::Done);
+                    }
+                    if line.trim().eq_ignore_ascii_case("DONE") {
+                        self.ok(writer, &command.tag, "IDLE completed").await?;
+                        return Ok(Next::Continue);
+                    }
+                    self.bad(writer, &command.tag, "expected DONE").await?;
+                    return Ok(Next::Continue);
+                }
+                event = incoming.recv() => {
+                    let Ok(event) = event else { continue };
+                    if event.email.eq_ignore_ascii_case(&user) && event.folder.eq_ignore_ascii_case(&folder) {
+                        let count = self.messages().await?.len();
+                        send(writer, &format!("* {count} EXISTS\r\n")).await?;
+                    }
+                }
+            }
+        }
     }
 
     async fn selected_messages<W>(
@@ -916,9 +1085,11 @@ impl Session {
 
     async fn messages(&mut self) -> Result<Vec<MessageMeta>> {
         let email = self.user.clone().context("not authenticated")?;
-        let mut messages = mailbox::list(
+        let folder = self.mailbox.clone().unwrap_or_else(|| "INBOX".to_string());
+        let mut messages = archive::list_folder(
             &mut self.redis,
             &email,
+            &folder,
             self.config.archive_max_messages as isize,
         )
         .await?;
@@ -933,6 +1104,10 @@ impl Session {
             max_messages: self.config.archive_max_messages as isize,
             smarthost: self.config.outbound_smarthost,
             tls: self.config.outbound_tls.clone(),
+            dkim_selector: self.config.dkim_selector.clone(),
+            dkim_domain: self.config.dkim_domain.clone(),
+            dkim_private_key: self.config.dkim_private_key.clone(),
+            quota_max_bytes: self.config.quota_max_bytes,
         }
     }
 
@@ -1035,13 +1210,9 @@ fn parse_quoted(input: &str) -> Option<(String, &str)> {
     None
 }
 
-fn inbox_matches(pattern: &str) -> bool {
+fn name_matches(pattern: &str, name: &str) -> bool {
     let pattern = pattern.trim();
-    pattern.is_empty()
-        || pattern == "*"
-        || pattern == "%"
-        || pattern.eq_ignore_ascii_case("INBOX")
-        || pattern.eq_ignore_ascii_case("*INBOX*")
+    pattern.is_empty() || pattern == "*" || pattern == "%" || name.eq_ignore_ascii_case(pattern)
 }
 
 fn format_flags(flags: &[String]) -> String {

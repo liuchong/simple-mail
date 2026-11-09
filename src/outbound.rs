@@ -573,27 +573,107 @@ pub async fn resolve_submit_host(smarthost: Option<SocketAddr>, domain: &str) ->
     lookup_mx(resolver, domain, 25).await
 }
 
-pub async fn lookup_mx(resolver: SocketAddr, domain: &str, port: u16) -> Result<MxTarget> {
-    let mx = dns_query(resolver, domain, 15).await?;
-    let hosts = parse_mx(&mx)?;
-    let host = hosts
-        .into_iter()
-        .min_by_key(|item| item.0)
-        .context("no MX record")?
-        .1;
-    let host = host.trim_end_matches('.').to_string();
-    if host.is_empty() {
+pub fn is_temporary(err: &anyhow::Error) -> bool {
+    let text = format!("{err:#}");
+    if let Some(index) = text.find("rejected:") {
+        let code = text[index + "rejected:".len()..].trim_start();
+        if code.starts_with('4') {
+            return true;
+        }
+        if code.starts_with('5') {
+            return false;
+        }
+    }
+    text.contains("connection failed")
+        || text.contains("DNS timed out")
+        || text.contains("timed out")
+        || text.contains("connection closed")
+}
+
+pub async fn deliver_targets(
+    targets: &[MxTarget],
+    tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    envelope: &Envelope,
+    raw: &[u8],
+) -> Result<()> {
+    if targets.is_empty() {
         anyhow::bail!("no MX record");
     }
-    let address = dns_query(resolver, &host, 1).await?;
-    let ip = parse_a(&address)?
-        .into_iter()
-        .next()
-        .context("no address")?;
-    Ok(MxTarget {
-        host,
-        addr: SocketAddr::new(ip, port),
-    })
+    let mut last = None;
+    for target in targets {
+        let hop = Hop {
+            addr: target.addr,
+            name: target.host.clone(),
+            tls: tls.clone(),
+        };
+        match submit(&hop, envelope, raw).await {
+            Ok(_) => return Ok(()),
+            Err(err) if is_temporary(&err) => last = Some(err),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last.context("no outbound route")?)
+}
+
+pub async fn deliver_domain(
+    smarthost: Option<SocketAddr>,
+    tls: Option<Arc<tokio_rustls::rustls::ClientConfig>>,
+    domain: &str,
+    envelope: &Envelope,
+    raw: &[u8],
+) -> Result<()> {
+    let targets = resolve_submit_targets(smarthost, domain).await?;
+    deliver_targets(&targets, tls, envelope, raw).await
+}
+
+pub async fn resolve_submit_targets(
+    smarthost: Option<SocketAddr>,
+    domain: &str,
+) -> Result<Vec<MxTarget>> {
+    if let Some(addr) = smarthost {
+        return Ok(vec![MxTarget {
+            host: domain.to_string(),
+            addr,
+        }]);
+    }
+    let resolver = std::env::var("DNS_RESOLVER")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .context("no outbound route")?;
+    lookup_mx_targets(resolver, domain, 25).await
+}
+
+pub async fn lookup_mx_targets(
+    resolver: SocketAddr,
+    domain: &str,
+    port: u16,
+) -> Result<Vec<MxTarget>> {
+    let mx = dns_query(resolver, domain, 15).await?;
+    let mut hosts = parse_mx(&mx)?;
+    hosts.sort_by_key(|item| item.0);
+    let mut targets = Vec::new();
+    for (_, host) in hosts {
+        let host = host.trim_end_matches('.').to_string();
+        if host.is_empty() {
+            continue;
+        }
+        let address = dns_query(resolver, &host, 1).await?;
+        for ip in parse_a(&address)? {
+            targets.push(MxTarget {
+                host: host.clone(),
+                addr: SocketAddr::new(ip, port),
+            });
+        }
+    }
+    if targets.is_empty() {
+        anyhow::bail!("no MX record");
+    }
+    Ok(targets)
+}
+
+pub async fn lookup_mx(resolver: SocketAddr, domain: &str, port: u16) -> Result<MxTarget> {
+    let mut targets = lookup_mx_targets(resolver, domain, port).await?;
+    Ok(targets.remove(0))
 }
 
 async fn dns_query(resolver: SocketAddr, domain: &str, qtype: u16) -> Result<Vec<u8>> {
@@ -1155,6 +1235,112 @@ mod tests {
         let found = lookup_mx(resolver, "example.com", 2525).await.unwrap();
         assert_eq!(found.host, "mx.test");
         assert_eq!(found.addr, "127.0.0.1:2525".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn deliver_targets_skips_a_closed_host_and_stops_on_rejection() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let open = listener.local_addr().unwrap();
+        let received = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = received.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            writer.write_all(b"220 ready\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer.write_all(b"250 EHLO\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer.write_all(b"250 MAIL\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer.write_all(b"250 RCPT\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer.write_all(b"354 Go\r\n").await.unwrap();
+            loop {
+                let line = read_reply_line(&mut reader).await;
+                if line.trim() == "." || line.is_empty() {
+                    break;
+                }
+            }
+            writer.write_all(b"250 queued\r\n").await.unwrap();
+        });
+        let envelope = Envelope {
+            mail_from: "a@example.com".into(),
+            recipients: vec!["b@example.net".into()],
+        };
+        let raw = b"Subject: Hi\r\n\r\nHello\r\n";
+        deliver_targets(
+            &[
+                MxTarget {
+                    host: "closed.test".into(),
+                    addr: "127.0.0.1:1".parse().unwrap(),
+                },
+                MxTarget {
+                    host: "open.test".into(),
+                    addr: open,
+                },
+            ],
+            None,
+            &envelope,
+            raw,
+        )
+        .await
+        .unwrap();
+        assert!(received.load(std::sync::atomic::Ordering::SeqCst));
+
+        let rejector = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rejected = rejector.local_addr().unwrap();
+        let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let spared_addr = second.local_addr().unwrap();
+        let spared = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let spared_flag = spared.clone();
+        tokio::spawn(async move {
+            let (stream, _) = rejector.accept().await.unwrap();
+            let (reader, mut writer) = stream.into_split();
+            let mut reader = BufReader::new(reader);
+            writer.write_all(b"220 ready\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer.write_all(b"250 EHLO\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer.write_all(b"250 MAIL\r\n").await.unwrap();
+            let _ = read_reply_line(&mut reader).await;
+            writer
+                .write_all(b"550 5.1.1 no such user\r\n")
+                .await
+                .unwrap();
+        });
+        tokio::spawn(async move {
+            if second.accept().await.is_ok() {
+                spared_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let err = deliver_targets(
+            &[
+                MxTarget {
+                    host: "reject.test".into(),
+                    addr: rejected,
+                },
+                MxTarget {
+                    host: "spare.test".into(),
+                    addr: spared_addr,
+                },
+            ],
+            None,
+            &envelope,
+            raw,
+        )
+        .await
+        .unwrap_err();
+        assert!(!is_temporary(&err), "{err:#}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!spared.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    async fn read_reply_line(reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> String {
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await;
+        line
     }
 
     #[tokio::test]
