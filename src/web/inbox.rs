@@ -79,10 +79,7 @@ struct MessageResponse {
 }
 
 pub fn routes() -> Router<Arc<ApiState>> {
-    Router::new()
-        .route("/", get(page))
-        .route("/assets/app.css", get(css))
-        .route("/assets/app.js", get(js))
+    super::assets::routes()
         .route("/v1/inbox", get(inbox_handler))
         .route("/v1/email/message", get(message_handler))
         .route("/v1/email/source", get(source_handler))
@@ -90,44 +87,6 @@ pub fn routes() -> Router<Arc<ApiState>> {
         .route("/v1/email/send", post(send_handler))
         .route("/v1/email/flag", post(flag_handler))
         .route("/v1/mailbox/password", post(password_handler))
-}
-
-async fn page() -> Response<Body> {
-    asset(
-        "text/html; charset=utf-8",
-        "no-cache",
-        include_str!("assets/index.html"),
-    )
-}
-
-async fn css() -> Response<Body> {
-    asset(
-        "text/css; charset=utf-8",
-        "no-cache",
-        include_str!("assets/app.css"),
-    )
-}
-
-async fn js() -> Response<Body> {
-    asset(
-        "text/javascript; charset=utf-8",
-        "no-cache",
-        include_str!("assets/app.js"),
-    )
-}
-
-fn asset(content_type: &'static str, cache: &'static str, body: &'static str) -> Response<Body> {
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, content_type)
-        .header(header::CACHE_CONTROL, cache)
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'none'",
-        )
-        .body(Body::from(body))
-        .unwrap_or_else(|_| Response::new(Body::from(body)))
 }
 
 async fn send_handler(

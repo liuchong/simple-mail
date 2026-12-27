@@ -21,6 +21,15 @@ const sendStatus = document.querySelector("#send-status");
 const sendButton = document.querySelector("#send-button");
 const sentKeys = new Set();
 let sending = false;
+const search = document.querySelector("#search-mail");
+const favorite = document.querySelector("#favorite");
+const tools = document.querySelector("#tools");
+const reveal = document.querySelector("#reveal");
+const notice = document.querySelector("#notice");
+let noticeTimer;
+let session = new AbortController();
+let selection = 0;
+let request = 0;
 
 const state = {
   token: sessionStorage.getItem(tokenKey) || "",
@@ -35,47 +44,115 @@ const state = {
   source: "",
   sourceNote: "",
   openParts: {},
+  filter: "all",
   error: "",
 };
+
+function notify(text) {
+  clearTimeout(noticeTimer);
+  notice.textContent = text;
+  notice.hidden = false;
+  noticeTimer = setTimeout(() => { notice.hidden = true; }, 3500);
+}
+
+function icon(name, extra = "") {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon " + extra);
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS(svg.namespaceURI, "use");
+  use.setAttribute("href", "#" + name);
+  svg.append(use);
+  return svg;
+}
+
+function resetMailbox() {
+  session.abort();
+  session = new AbortController();
+  selection++;
+  request++;
+  sentKeys.clear();
+  sendForm.reset();
+  sendForm.hidden = true;
+  sendStatus.textContent = "";
+  reader.hidden = false;
+  search.value = "";
+  notice.hidden = true;
+  workspace.classList.remove("reading-open");
+  Object.assign(state, { messages: [], detail: null, selectedId: "", source: "", error: "", openParts: {}, filter: "all" });
+  releaseSendButton();
+  render();
+}
+
+reveal.addEventListener("click", () => {
+  const show = gateToken.type === "password";
+  gateToken.type = show ? "text" : "password";
+  reveal.textContent = show ? "隐藏" : "显示";
+  reveal.setAttribute("aria-pressed", String(show));
+});
 
 gateForm.addEventListener("submit", (event) => {
   event.preventDefault();
   state.token = gateToken.value.trim();
   state.email = gateEmail.value.trim().toLowerCase();
-  sessionStorage.setItem(tokenKey, state.token);
-  sessionStorage.setItem(emailKey, state.email);
   enter().catch((error) => showGate(error.message));
 });
 
 document.querySelector("#switch-form").addEventListener("submit", (event) => {
   event.preventDefault();
-  state.email = mailboxInput.value.trim().toLowerCase();
-  sessionStorage.setItem(emailKey, state.email);
-  state.selectedId = "";
-  state.detail = null;
-  workspace.classList.remove("reading-open");
-  enter().catch((error) => {
-    state.error = error.message;
-    render();
-  });
+  const next = mailboxInput.value.trim().toLowerCase();
+  if (next === state.email) return;
+  if (sending) return notify("请等邮件发送完成再切换邮箱");
+  if (hasDraft() && !confirm("切换邮箱会清空当前草稿，继续吗？")) return;
+  resetMailbox();
+  state.email = next;
+  enter().catch((error) => showGate(error.message));
 });
 
-document.querySelector("#compose").addEventListener("click", () => {
-  state.selectedId = "";
-  state.detail = null;
-  sendStatus.textContent = "";
-  sendStatus.className = "";
+function hasDraft() {
+  return Boolean(sendSubject.value || sendText.value || sendTo.value) && !sentKeys.has(canonicalMail());
+}
+
+function compose(reply) {
+  if (sending) return;
+  if (reply && hasDraft() && !confirm("用这封回复替换当前草稿吗？")) return;
+  if (reply || !hasDraft()) {
+    sendForm.reset();
+    sendStatus.textContent = "";
+    if (reply) {
+      sendTo.value = reply.reply_to?.[0]?.address || reply.from?.[0]?.address || "";
+      sendSubject.value = "Re: " + (reply.subject || "").replace(/^re:\s*/i, "");
+    }
+  }
+  releaseSendButton();
   sendForm.hidden = false;
   reader.hidden = true;
+  tools.hidden = true;
   workspace.classList.add("reading-open");
-  render();
-});
+  document.querySelector(".reader").scrollTop = 0;
+  (sendTo.value ? sendText : sendTo).focus();
+}
+
+function closeCompose() {
+  sendForm.hidden = true;
+  reader.hidden = false;
+  if (!state.selectedId) workspace.classList.remove("reading-open");
+  renderReader();
+}
+
+document.querySelector("#compose").addEventListener("click", () => compose());
+document.querySelector("#reply-to").addEventListener("click", () => compose(state.detail?.message));
+document.querySelector("#cancel").addEventListener("click", closeCompose);
 
 sendForm.addEventListener("submit", (event) => {
   event.preventDefault();
+  if (sending) return;
+  const current = session;
   sendMail().catch((error) => {
+    if (current !== session) return;
     sendStatus.className = "form-error";
     sendStatus.textContent = error.message;
+  }).finally(() => {
+    if (current === session) releaseSendButton();
   });
 });
 
@@ -83,45 +160,52 @@ for (const field of [sendTo, sendSubject, sendText]) {
   field.addEventListener("input", () => {
     if (sending) return;
     sendButton.disabled = sentKeys.has(canonicalMail());
-    if (!sendButton.disabled && sendStatus.textContent.startsWith("这封邮件已经发送")) {
-      sendStatus.textContent = "";
-    }
+    if (!sendButton.disabled) sendStatus.textContent = "";
   });
 }
 
-document.querySelector("#refresh").addEventListener("click", () => {
-  loadList().catch((error) => {
-    state.error = error.message;
-    render();
-  });
+document.querySelector("#refresh").addEventListener("click", async (event) => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  try {
+    await loadList();
+    if (!shell.hidden) notify("收件箱已刷新");
+  } catch (error) {
+    if (!shell.hidden) notify(error.message);
+  } finally {
+    button.disabled = false;
+  }
 });
 
 document.querySelector("#lock").addEventListener("click", () => {
-  sessionStorage.removeItem(tokenKey);
-  state.token = "";
+  if (hasDraft() && !confirm("锁定邮箱会清空当前草稿，继续吗？")) return;
   showGate("");
+  gateToken.focus();
 });
 
 back.addEventListener("click", () => {
   workspace.classList.remove("reading-open");
-  sendForm.hidden = true;
-  reader.hidden = false;
+  closeCompose();
 });
 
 document.addEventListener("keydown", (event) => {
+  if (shell.hidden) return;
+  if (event.key === "Escape" && !sendForm.hidden) return closeCompose();
   if (event.target.matches("input, textarea")) return;
+  if (!sendForm.hidden || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (event.key === "/") { event.preventDefault(); search.focus(); return; }
   if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-  if (!state.messages.length) return;
+  const matches = visibleMessages();
+  if (!matches.length) return;
   event.preventDefault();
-  const index = state.messages.findIndex((item) => item.id === state.selectedId);
+  const index = matches.findIndex((item) => item.id === state.selectedId);
   const next = event.key === "ArrowDown" ? index + 1 : index - 1;
-  const message = state.messages[Math.max(0, Math.min(state.messages.length - 1, next < 0 ? 0 : next))];
+  const message = matches[Math.max(0, Math.min(matches.length - 1, next))];
   if (message) selectMessage(message.id);
 });
 
 if (state.token && state.email) {
   gateEmail.value = state.email;
-  gateToken.value = state.token;
   enter().catch((error) => showGate(error.message));
 }
 
@@ -136,13 +220,33 @@ async function enter() {
     showGate("请填写收件地址和访问令牌");
     return;
   }
-  gate.hidden = true;
-  shell.hidden = false;
-  mailboxInput.value = state.email;
-  await loadList();
+  const submit = gateForm.querySelector("[type=submit]");
+  const current = session;
+  submit.disabled = true;
+  try {
+    await loadList();
+    if (current !== session) return;
+    sessionStorage.setItem(tokenKey, state.token);
+    sessionStorage.setItem(emailKey, state.email);
+    gateToken.value = "";
+    gate.hidden = true;
+    shell.hidden = false;
+    mailboxInput.value = state.email;
+    if (!state.selectedId && state.messages.length && matchMedia("(min-width:761px)").matches) {
+      await selectMessage(state.messages[0].id);
+    }
+  } finally {
+    submit.disabled = false;
+  }
 }
 
 function showGate(message) {
+  sessionStorage.removeItem(tokenKey);
+  sessionStorage.removeItem(emailKey);
+  state.token = "";
+  gateToken.value = "";
+  if (gateToken.type === "text") reveal.click();
+  resetMailbox();
   gate.hidden = false;
   shell.hidden = true;
   gateError.textContent = message || "";
@@ -150,18 +254,25 @@ function showGate(message) {
 }
 
 async function loadList() {
+  const serial = ++request;
   const data = await api(`/v1/inbox?email=${encodeURIComponent(state.email)}`);
+  if (serial !== request) return;
   state.email = data.email;
   state.messages = data.messages;
   state.retained = data.retained;
   state.ttlSeconds = data.ttl_seconds;
   state.error = "";
-  mailboxInput.value = state.email;
+  if (document.activeElement !== mailboxInput) mailboxInput.value = state.email;
   if (state.selectedId && !state.messages.some((item) => item.id === state.selectedId)) {
     state.selectedId = "";
     state.detail = null;
+    selection++;
+    if (sendForm.hidden) workspace.classList.remove("reading-open");
+    renderReader();
+  } else {
+    renderTools();
   }
-  render();
+  renderList();
 }
 
 function canonicalMail() {
@@ -175,6 +286,7 @@ function canonicalMail() {
 
 function releaseSendButton() {
   sending = false;
+  for (const field of [sendTo, sendSubject, sendText]) field.readOnly = false;
   sendButton.textContent = "发送";
   sendButton.disabled = sentKeys.has(canonicalMail());
 }
@@ -189,11 +301,13 @@ async function sendMail() {
     return;
   }
   sending = true;
+  for (const field of [sendTo, sendSubject, sendText]) field.readOnly = true;
   sendButton.disabled = true;
   sendButton.textContent = "正在发送";
   sendStatus.className = "send-status";
   sendStatus.textContent = "正在发送";
   const response = await fetch("/v1/email/send", {
+    signal: session.signal,
     method: "POST",
     headers: {
       Authorization: `Bearer ${state.token}`,
@@ -220,16 +334,17 @@ async function sendMail() {
   const mark = data.digest ? data.digest.slice(0, 12) : "";
   sendStatus.className = "send-status";
   sendStatus.textContent = mark ? `${data.message || "已发送"} ${mark}` : data.message || "已发送";
-  releaseSendButton();
-  if (data.id) {
-    sendForm.hidden = true;
-    reader.hidden = false;
+  notify(data.message || "已发送");
+  if (data.id && state.email === sendTo.value.trim().toLowerCase() && !sendForm.hidden) {
     await loadList();
-    await selectMessage(data.id);
+    if (!sendForm.hidden && state.messages.some(item => item.id === data.id)) await selectMessage(data.id);
   }
 }
 
 async function selectMessage(id) {
+  const serial = ++selection;
+  state.detail = null;
+  state.error = "";
   sendForm.hidden = true;
   reader.hidden = false;
   state.selectedId = id;
@@ -238,12 +353,17 @@ async function selectMessage(id) {
   state.sourceNote = "";
   state.openParts = {};
   workspace.classList.add("reading-open");
+  document.querySelector(".reader").scrollTop = 0;
   render();
+  list.querySelector("[aria-current]")?.scrollIntoView({ block: "nearest" });
   try {
-    state.detail = await api(`/v1/email/message?email=${encodeURIComponent(state.email)}&id=${encodeURIComponent(id)}`);
+    const detail = await api(`/v1/email/message?email=${encodeURIComponent(state.email)}&id=${encodeURIComponent(id)}`);
+    if (serial !== selection) return;
+    state.detail = detail;
     state.bodyMode = state.detail.message && state.detail.message.html ? "html" : "plain";
     state.error = "";
   } catch (error) {
+    if (serial !== selection) return;
     state.detail = null;
     state.error = error.message;
   }
@@ -251,42 +371,115 @@ async function selectMessage(id) {
 }
 
 function render() {
-  const hours = state.ttlSeconds % 3600 === 0 ? `${state.ttlSeconds / 3600} 小时` : `${state.ttlSeconds} 秒`;
-  listMeta.textContent = state.messages.length
-    ? `${state.messages.length} 封 · 每个地址保留最近 ${state.retained} 封 · 保存 ${hours}`
-    : `每个地址保留最近 ${state.retained} 封 · 保存 ${hours}`;
-  list.replaceChildren();
-  if (!state.messages.length) {
-    list.append(node("p", "empty", "这个地址还没有邮件。"));
+  renderList();
+  renderReader();
+}
+
+function starred(item) {
+  return item?.flags?.includes("\\Flagged") || false;
+}
+
+function visibleMessages() {
+  const query = search.value.trim().toLowerCase();
+  return state.messages.filter(item => {
+    if (state.filter === "starred" && !starred(item)) return false;
+    if (state.filter === "attachments" && !item.has_attachment) return false;
+    return !query || [item.subject, item.from, item.preview, item.mail_from]
+      .some(text => text?.toLowerCase().includes(query));
+  });
+}
+
+search.addEventListener("input", renderList);
+for (const button of document.querySelectorAll("[data-filter]")) {
+  button.addEventListener("click", () => {
+    state.filter = button.dataset.filter;
+    renderList();
+  });
+}
+
+function renderTools() {
+  const item = state.messages.find(item => item.id === state.selectedId);
+  tools.hidden = !sendForm.hidden || !item || !state.detail?.message;
+  favorite.setAttribute("aria-pressed", String(starred(item)));
+  favorite.querySelector("span").textContent = starred(item) ? "取消星标" : "星标";
+  document.querySelector("#reply-to").disabled = !(state.detail?.message?.reply_to?.[0]?.address || state.detail?.message?.from?.[0]?.address);
+}
+
+favorite.addEventListener("click", async () => {
+  const item = state.messages.find(item => item.id === state.selectedId);
+  if (!item) return;
+  const current = session;
+  const flags = new Set(item.flags);
+  if (starred(item)) flags.delete("\\Flagged");
+  else flags.add("\\Flagged");
+  favorite.disabled = true;
+  try {
+    const response = await authorized("/v1/email/flag", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: state.email, id: item.id, flags: [...flags] }),
+    });
+    const saved = await response.json();
+    if (current !== session) return;
+    const fresh = state.messages.find(message => message.id === saved.id);
+    if (fresh) fresh.flags = saved.flags;
+    renderTools();
+    renderList();
+  } catch (error) {
+    if (current === session) notify(error.message);
+  } finally {
+    favorite.disabled = false;
   }
-  for (const item of state.messages) {
+});
+
+function avatarFor(value) {
+  const name = displayName(value);
+  return node("span", "avatar tone-" + (name.codePointAt(0) % 4), initial(name));
+}
+
+function renderList() {
+  const matches = visibleMessages();
+  for (const button of document.querySelectorAll("[data-filter]")) {
+    button.setAttribute("aria-pressed", String(button.dataset.filter === state.filter));
+  }
+  document.querySelector("#count").textContent = matches.length;
+  const duration = state.ttlSeconds % 3600 === 0 ? `${state.ttlSeconds / 3600} 小时` : `${state.ttlSeconds} 秒`;
+  listMeta.textContent = `最多保留 ${state.retained} 封 · ${state.ttlSeconds ? "保存 " + duration : "不按时间过期"}`;
+  list.replaceChildren();
+  if (!matches.length) {
+    list.append(node("p", "empty", state.messages.length ? "没有符合条件的邮件" : "还没有收到邮件"));
+  }
+  for (const item of matches) {
     const button = node("button", "mail-item");
     button.type = "button";
     if (item.id === state.selectedId) button.setAttribute("aria-current", "true");
     button.addEventListener("click", () => selectMessage(item.id));
-    const avatar = node("span", "avatar", initial(item.from || item.subject));
+    const avatar = avatarFor(item.from || item.subject);
     const body = node("span");
     const row = node("span", "row");
     const when = node("span", "when", formatTime(item.date || item.received_at));
-    if (item.has_attachment) when.prepend(node("span", "paperclip", "附件 "));
+    if (item.has_attachment) when.prepend(icon("clip"));
+    if (starred(item)) when.prepend(icon("star", "starred"));
     row.append(node("span", "sender", displayName(item.from)), when);
     const subject = node("span", "subject-line", item.subject || "（无主题）");
     body.append(row, subject, node("span", "preview", item.preview || ""));
     button.append(avatar, body);
     list.append(button);
   }
-  renderReader();
 }
 
 function renderReader() {
+  renderTools();
   reader.replaceChildren();
   if (state.error) reader.append(node("p", "form-error", state.error));
   if (!state.selectedId) {
-    reader.append(node("p", "placeholder", "选择一封邮件"));
+    const empty = node("div", "placeholder");
+    empty.append(icon("mail"), node("strong", null, "选择一封邮件"), node("span", null, "按 ↑ 或 ↓ 切换邮件，按 / 搜索"));
+    reader.append(empty);
     return;
   }
   if (!state.detail) {
-    reader.append(node("p", "placeholder", "正在读取…"));
+    if (!state.error) reader.append(node("p", "placeholder", "正在读取…"));
     return;
   }
   const detail = state.detail;
@@ -300,7 +493,14 @@ function renderReader() {
     return;
   }
   article.append(node("h1", null, message.subject || "（无主题）"));
-  article.append(facts(message, detail));
+  const name = message.from?.[0]?.name || message.from?.[0]?.address || detail.envelope.mail_from;
+  const byline = node("div", "byline");
+  const sender = node("div");
+  sender.append(node("strong", null, name || "未知发件人"), node("small", null, formatFull(detail.received_at)));
+  byline.append(avatarFor(name), sender);
+  const more = node("details");
+  more.append(node("summary", null, "收发详情"), facts(message, detail));
+  article.append(byline, more);
   if (message.attachments.length) {
     const chips = node("div", "chips");
     for (const attachment of message.attachments) {
@@ -343,7 +543,9 @@ function tabs() {
     button.addEventListener("click", () => {
       state.tab = id;
       if (id === "source" && !state.source) {
-        loadSource().then(render).catch((error) => {
+        const current = selection;
+        loadSource().then(renderReader).catch((error) => {
+          if (current !== selection) return;
           state.sourceNote = error.message;
           render();
         });
@@ -465,7 +667,7 @@ function renderSource() {
   const wrap = node("div");
   if (state.sourceNote) wrap.append(node("p", "note", state.sourceNote));
   if (!state.source) {
-    wrap.append(node("p", "placeholder", "正在读取原文…"));
+    if (!state.sourceNote) wrap.append(node("p", "placeholder", "正在读取原文…"));
     return wrap;
   }
   const pre = node("pre", "source");
@@ -478,15 +680,10 @@ function renderSource() {
 }
 
 async function loadSource() {
-  const response = await fetch(`/v1/email/source?email=${encodeURIComponent(state.email)}&id=${encodeURIComponent(state.selectedId)}`, {
-    headers: { Authorization: `Bearer ${state.token}` },
-  });
-  if (response.status === 401) {
-    showGate("访问令牌无效");
-    throw new Error("访问令牌无效");
-  }
-  if (!response.ok) throw new Error(await errorMessage(response));
+  const current = selection;
+  const response = await authorized(`/v1/email/source?email=${encodeURIComponent(state.email)}&id=${encodeURIComponent(state.selectedId)}`);
   const bytes = new Uint8Array(await response.arrayBuffer());
+  if (current !== selection) return;
   try {
     state.source = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
     state.sourceNote = "";
@@ -520,8 +717,9 @@ async function api(path) {
   return response.json();
 }
 
-async function authorized(path) {
-  const response = await fetch(path, { headers: { Authorization: `Bearer ${state.token}` } });
+async function authorized(path, options = {}) {
+  const response = await fetch(path, { ...options, signal: session.signal,
+    headers: { ...options.headers, Authorization: `Bearer ${state.token}` } });
   if (response.status === 401) {
     showGate("访问令牌无效");
     throw new Error("访问令牌无效");

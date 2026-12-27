@@ -3,56 +3,125 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>邮件</title>
+  <meta name="theme-color" content="#f6f7f2">
+  <title>Simple Mail · 个人邮箱</title>
   <link rel="stylesheet" href="/assets/app.css">
+  <script defer src="/assets/app.js"></script>
 </head>
 <body>
-  <div id="gate" class="gate">
-    <form id="gate-form" class="gate-card">
-      <p class="eyebrow">Simple Mail</p>
-      <h1>阅读收到的邮件</h1>
-      <p class="lede">按收件地址打开归档。访问令牌只保存在这次浏览器会话中。</p>
-      <label for="gate-email">收件地址</label>
-      <input id="gate-email" name="email" autocomplete="off" spellcheck="false" required>
-      <label for="gate-token">访问令牌</label>
-      <input id="gate-token" name="token" type="password" autocomplete="current-password" required>
-      <p id="gate-error" class="form-error" role="alert"></p>
-      <button type="submit">打开邮箱</button>
-    </form>
-  </div>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="mark" viewBox="0 0 32 32">
+      <rect width="32" height="32" rx="9" fill="currentColor" stroke="none"/>
+      <path d="M6 10.5 16 18l10-7.5M6 21.5h20" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3"/>
+    </symbol>
+    <symbol id="mail" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m3 6 9 7 9-7"/></symbol>
+    <symbol id="key" viewBox="0 0 24 24"><path d="M14 14a6 6 0 1 0-4-4l-7 7v4h4v-3h3v-2z"/><circle cx="16" cy="8" r="1"/></symbol>
+    <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M3 12h17m-7-7 7 7-7 7"/></symbol>
+    <symbol id="write" viewBox="0 0 24 24"><path d="M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M18 3l3 3-10 10-4 1 1-4Z"/></symbol>
+    <symbol id="refresh-icon" viewBox="0 0 24 24"><path d="M20 4v6h-6m6 0a8.5 8.5 0 1 0-.4 6"/></symbol>
+    <symbol id="lock-icon" viewBox="0 0 24 24"><rect x="4" y="10" width="16" height="11" rx="2.5"/><path d="M7 10V7a5 5 0 1 1 10 0v3m-5 4v3"/></symbol>
+    <symbol id="star" viewBox="0 0 24 24"><path d="m12 2 3 6.3 7 1-5 5 1.2 6.8-6.2-3.3-6.2 3.3L7 14.3l-5-5 7-1Z"/></symbol>
+    <symbol id="clip" viewBox="0 0 24 24"><path d="M9 12.5 15 6.5a2.2 2.2 0 0 1 3.1 3.1L10 17.7a4 4 0 1 1-5.7-5.6l9-9M20 13l-7.4 7.4a6 6 0 0 1-8.5 0"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+    <symbol id="reply" viewBox="0 0 24 24"><path d="m10 5-7 6 7 6v-4c6 0 9 2 11 6-1-8-4-10-11-10Z"/></symbol>
+  </svg>
+  <main id="gate" class="gate">
+    <div class="letter">
+      <div class="cover">
+        <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Simple Mail</div>
+        <svg class="landscape" aria-hidden="true" viewBox="0 0 520 480">
+          <defs>
+            <clipPath id="art"><rect x="91" y="49" width="330" height="366"/></clipPath>
+            <pattern id="ripple" width="25" height="13" patternUnits="userSpaceOnUse"><path d="M0 5h15m4 0h2" stroke="#d9e9d5" stroke-width="1.7"/></pattern>
+            <filter id="paper"><feTurbulence type="fractalNoise" baseFrequency=".68" numOctaves="3" stitchTiles="stitch"/></filter>
+          </defs>
+          <g transform="rotate(-7 254 230)">
+            <path fill="#7c9888" opacity=".22" d="M70 31h378v418H70z"/>
+            <rect x="70" y="28" width="372" height="407" fill="#fffdf3" stroke="#fffdf3" stroke-width="16" stroke-dasharray="1 15" stroke-linecap="round"/>
+            <g clip-path="url(#art)">
+              <path fill="#f2e6c7" d="M90 48h335v367H90z"/>
+              <circle cx="302" cy="163" r="61" fill="#ee714e"/>
+              <path fill="#fff9e5" d="M138 150q16-16 34-11 29-27 60 4 26-1 31 8zm155 26q17-13 28-8 21-20 41 3 20-1 21 6z"/>
+              <path fill="#90bcae" d="M80 253 173 166l39 35 13-7 48 49 28-22 29 8 66-58 45 20v118H80Z"/>
+              <path fill="#477f76" d="M85 197q39 9 70 40l24-8 51 35 44-9 22 22 137-71v104H85Z"/>
+              <path fill="#1d554f" d="m81 250 33-17 51 23 25 2 41 15 80 11 123-54v95H81Z"/>
+              <path fill="#6aaca3" d="M88 285h350v129H88z"/>
+              <path fill="url(#ripple)" d="M88 285h350v129H88z"/>
+              <path d="M240 294h79m-65 9h36m-30 12h54m-67 11h51m-57 11h23" stroke="#fff4cf" stroke-width="3.5" stroke-linecap="round"/>
+              <path fill="#163f3b" d="m81 306 92 34 18 33 54 20 53 28H76zm365 18-92 42-13 24-93 38h187z"/>
+              <path d="m93 344 22-85 24 85h-14l20 35H85l16-35zm44 31 22-67 16 67-8-3 13 35h-56zm186 36 24-64 20 64 13-55-9 2 28-78 25 78-11-3 30 58z" fill="#113a35"/>
+              <path d="m213 365 59 1-12 11-37-2z" fill="#143f3a"/><path fill="#fff8de" d="m243 312-24 49h24z"/><path fill="#f79761" d="m248 326 18 35h-18z"/>
+              <path d="M132 122q12-4 18 3 6-11 17-11m-1-20q12-4 18 3 5-9 16-9m0 37q9-3 13 2 4-9 12-9" fill="none" stroke="#164740" stroke-width="3" stroke-linecap="round"/>
+              <rect x="91" y="49" width="330" height="367" opacity=".19" filter="url(#paper)"/>
+              <text x="106" y="400" fill="#fff6de" font-size="13" letter-spacing="3" font-weight="700">SIMPLE MAIL</text>
+            </g>
+          </g>
+          <g transform="translate(398 99) rotate(12)" stroke="#173e39" opacity=".77" fill="none">
+            <circle r="58" stroke-width="2"/><circle r="51"/><circle r="34"/>
+            <path d="M-22 3 22-14 7 17 0 7-22 3m22 4 22-21" stroke-width="2.4" stroke-linejoin="round"/>
+            <path d="M-55-15q-29-17-60 0t-57 0m116 12q-29-17-60 0t-57 0m117 12q-29-17-60 0t-57 0m120 12q-29-17-60 0t-57 0" stroke-width="2.3"/>
+            <path d="M-43 0h2m82 0h2M0-44v2m0 84v2" stroke-width="4" stroke-linecap="round"/>
+          </g>
+        </svg>
+      </div>
+      <form id="gate-form" class="gate-card">
+        <h1>打开邮箱</h1>
+        <p class="lede">输入邮箱地址和服务端的访问令牌。</p>
+        <label for="gate-email">邮箱地址</label>
+        <div class="control"><svg class="icon"><use href="#mail"/></svg><input id="gate-email" name="email" type="email" placeholder="you@example.com" autocomplete="username" spellcheck="false" required></div>
+        <label for="gate-token">访问令牌</label>
+        <div class="control"><svg class="icon"><use href="#key"/></svg><input id="gate-token" name="token" type="password" placeholder="输入令牌" autocomplete="off" required><button type="button" id="reveal" class="subtle" aria-pressed="false">显示</button></div>
+        <p id="gate-error" class="form-error" role="alert"></p>
+        <button class="primary enter" type="submit">进入收件箱<svg class="icon"><use href="#arrow"/></svg></button>
+        <p class="privacy"><svg class="icon"><use href="#lock-icon"/></svg>令牌仅保存在当前标签页的会话中</p>
+      </form>
+    </div>
+  </main>
   <div id="shell" class="shell" hidden>
     <header class="topbar">
-      <button type="button" id="back" class="text-button back" hidden>返回</button>
-      <div class="brand">邮件</div>
-      <form id="switch-form" class="switch">
-        <label class="sr" for="mailbox">收件地址</label>
-        <input id="mailbox" spellcheck="false" autocomplete="off">
+      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Simple Mail</div>
+      <form id="switch-form" class="switch control">
+        <label class="sr" for="mailbox">切换邮箱地址</label>
+        <input id="mailbox" type="email" required spellcheck="false" autocomplete="off">
+        <button type="submit" aria-label="切换邮箱" title="切换邮箱"><svg class="icon"><use href="#arrow"/></svg></button>
       </form>
-      <button type="button" id="compose" class="text-button">写信</button>
-      <button type="button" id="refresh" class="text-button">刷新</button>
-      <button type="button" id="lock" class="text-button">更换令牌</button>
+      <button type="button" id="lock" title="锁定邮箱" aria-label="锁定邮箱"><svg class="icon"><use href="#lock-icon"/></svg><span>锁定</span></button>
+      <button type="button" id="compose" class="primary"><svg class="icon"><use href="#write"/></svg>写信</button>
     </header>
-    <div id="workspace" class="workspace">
-      <section class="list-pane" aria-label="邮件列表">
-        <p id="list-meta" class="list-meta"></p>
+    <main id="workspace" class="workspace">
+      <aside class="list-pane" aria-label="邮件列表">
+        <div class="list-head">
+          <div class="row"><h1>收件箱 <span id="count"></span></h1><button type="button" id="refresh" aria-label="刷新收件箱" title="刷新"><svg class="icon"><use href="#refresh-icon"/></svg></button></div>
+          <div class="control search"><svg class="icon"><use href="#search"/></svg><input type="search" id="search-mail" aria-label="搜索邮件" placeholder="搜索发件人、主题或摘要"></div>
+          <div class="filters" role="group" aria-label="筛选邮件">
+            <button data-filter="all" aria-pressed="true">全部</button>
+            <button data-filter="starred" aria-pressed="false">星标</button>
+            <button data-filter="attachments" aria-pressed="false">有附件</button>
+          </div>
+        </div>
         <div id="list" class="list"></div>
-      </section>
+        <p id="list-meta" class="list-meta" role="status"></p>
+      </aside>
       <section class="reader" aria-label="邮件内容">
+        <div class="reader-bar">
+          <button id="back" class="back" type="button"><svg class="icon"><use href="#arrow"/></svg>收件箱</button>
+          <div id="tools" hidden>
+            <button type="button" id="favorite" aria-pressed="false"><svg class="icon"><use href="#star"/></svg><span>星标</span></button>
+            <button type="button" id="reply-to"><svg class="icon"><use href="#reply"/></svg>回复</button>
+          </div>
+        </div>
         <form id="send-form" class="compose" hidden>
-          <h1>写一封纯文本邮件</h1>
-          <label for="send-to">收件人</label>
-          <input id="send-to" name="to" autocomplete="off" spellcheck="false" required>
-          <label for="send-subject">主题</label>
-          <input id="send-subject" name="subject" autocomplete="off">
-          <label for="send-text">正文</label>
-          <textarea id="send-text" name="text"></textarea>
-          <p id="send-status" role="status"></p>
-          <button id="send-button" type="submit">发送</button>
+          <div class="row"><h1>写信</h1><button id="cancel" type="button" aria-label="收起草稿" title="收起草稿"><svg class="icon"><use href="#close"/></svg></button></div>
+          <label>收件人<input type="email" id="send-to" name="to" placeholder="name@example.com" autocomplete="off" spellcheck="false" required></label>
+          <label>主题<input id="send-subject" name="subject" autocomplete="off"></label>
+          <textarea id="send-text" name="text" placeholder="写下邮件内容…" aria-label="正文"></textarea>
+          <footer><button class="primary" id="send-button" type="submit">发送</button><p id="send-status" role="status"></p></footer>
         </form>
         <div id="reader"></div>
       </section>
-    </div>
+    </main>
+    <p id="notice" role="status" hidden></p>
   </div>
-  <script src="/assets/app.js"></script>
 </body>
 </html>
