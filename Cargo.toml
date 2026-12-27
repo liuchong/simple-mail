@@ -2,6 +2,10 @@
 name = "simple-mail"
 version = "0.1.0"
 edition = "2021"
+description = "Self-hosted mail server with a web inbox, CLI, HTTP API and MCP tools"
+repository = "https://github.com/liuchong/simple-mail"
+readme = "README.md"
+license-file = "LICENSE"
 default-run = "simple-mail-server"
 
 [dependencies]
