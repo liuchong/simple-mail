@@ -1,13 +1,12 @@
 [package]
-name = "simple-mail-server"
+name = "simple-mail"
 version = "0.1.0"
 edition = "2021"
+default-run = "simple-mail-server"
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 axum = "0.7"
-tower = { version = "0.4", features = ["util"] }
-tower-http = { version = "0.5", features = ["trace"] }
 redis = { version = "0.25", features = ["tokio-comp"] }
 mailparse = "0.15"
 serde = { version = "1", features = ["derive"] }
@@ -48,5 +47,6 @@ lto = true
 strip = true
 
 [dev-dependencies]
+tower = { version = "0.4", features = ["util"] }
 rcgen = "0.13"
 serde_json = "1"

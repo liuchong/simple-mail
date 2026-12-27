@@ -1,5 +1,4 @@
 use anyhow::Result;
-use reqwest;
 use serde::Deserialize;
 use std::env;
 use std::time::{Duration, Instant};
@@ -48,8 +47,8 @@ async fn get_code(
             reqwest::StatusCode::OK => {
                 let data: CodeResponse = resp.json().await?;
                 println!(
-                    "✅ Code received for {}: {} (ttl={}s)",
-                    data.email, data.code, data.ttl_seconds
+                    "Code received for {} at {} (ttl={}s)",
+                    data.email, data.received_at, data.ttl_seconds
                 );
                 return Ok(data.code);
             }

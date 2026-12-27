@@ -71,9 +71,14 @@ fn cli_lists_shows_sends_and_flags_without_redis() {
     let email = format!("cli-{nanos}@box.test");
     let mut server = Command::new(env!("CARGO_BIN_EXE_simple-mail-server"));
     server
+        .env_clear()
         .env("MAIL_DOMAIN", "box.test")
         .env("API_TOKEN", "test-token")
-        .env("REDIS_URL", "redis://127.0.0.1:6379/15")
+        .env(
+            "REDIS_URL",
+            std::env::var("SIMPLE_MAIL_TEST_REDIS_URL")
+                .unwrap_or_else(|_| "redis://127.0.0.1:6379/15".into()),
+        )
         .env("API_BIND", format!("127.0.0.1:{api_port}"))
         .env("SMTP_BIND", "127.0.0.1:0")
         .env("LMTP_BIND", "127.0.0.1:0")
@@ -249,4 +254,92 @@ impl Drop for ServerGuard<'_> {
 
 fn scopeguard(child: &mut std::process::Child) -> ServerGuard<'_> {
     ServerGuard { child }
+}
+
+#[test]
+fn server_requires_an_explicit_api_token() {
+    for value in [None, Some("  ")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_simple-mail-server"));
+        cmd.env_clear();
+        if let Some(token) = value {
+            cmd.env("API_TOKEN", token);
+        }
+        let result = cmd.output().unwrap();
+        assert!(!result.status.success());
+        assert!(text(&result.stderr).contains("API_TOKEN is required"));
+    }
+}
+
+#[test]
+fn smtp_delivery_exposes_only_the_current_code_to_authenticated_http_clients() {
+    let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let smtp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_addr = api.local_addr().unwrap();
+    let smtp_addr = smtp.local_addr().unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_simple-mail-server"));
+    cmd.env_clear()
+        .env("MAIL_DOMAIN", "mail.example.test")
+        .env("API_TOKEN", "integration-token")
+        .env(
+            "REDIS_URL",
+            std::env::var("SIMPLE_MAIL_TEST_REDIS_URL")
+                .unwrap_or_else(|_| "redis://127.0.0.1:6379/15".into()),
+        )
+        .env("API_BIND", api_addr.to_string())
+        .env("SMTP_BIND", smtp_addr.to_string())
+        .env("OUTBOUND_SMARTHOST", "127.0.0.1:1")
+        .stdout(Stdio::null());
+    for name in [
+        "LMTP_BIND",
+        "SUBMISSION_BIND",
+        "IMAP_BIND",
+        "POP3_BIND",
+        "MANAGESIEVE_BIND",
+    ] {
+        cmd.env(name, "127.0.0.1:0");
+    }
+    drop((smtp, api));
+    let mut process = cmd.spawn().unwrap();
+    let _guard = scopeguard(&mut process);
+    wait_for_port(api_addr.port());
+    wait_for_port(smtp_addr.port());
+    let email = format!("smoke-{}@mail.example.test", uuid::Uuid::new_v4().simple());
+    let query = |token: &str| {
+        use std::io::Read;
+        let mut stream = std::net::TcpStream::connect(api_addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        write!(stream,"GET /v1/code?email={email} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert!(query("wrong").starts_with("HTTP/1.1 401"));
+    for code in ["162738", "294051"] {
+        let mut stream = std::net::TcpStream::connect(smtp_addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        for (line,expected) in [
+            (String::new(),"220"),
+            ("HELO sender.example.test\r\n".into(),"250"),
+            ("MAIL FROM:<hello@example.test>\r\n".into(),"250"),
+            (format!("RCPT TO:<{email}>\r\n"),"250"),
+            ("DATA\r\n".into(),"354"),
+            (format!("From: hello@example.test\r\nTo: {email}\r\nSubject: Login\r\n\r\nYour code: {code}\r\n.\r\n"),"250"),
+            ("QUIT\r\n".into(),"221"),
+        ] {
+            stream.write_all(line.as_bytes()).unwrap();
+            let reply=read_line(&mut reader);
+            assert!(reply.starts_with(expected),"{reply}");
+        }
+        let response = query("integration-token");
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        let body: serde_json::Value =
+            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body["code"], code);
+        assert_eq!(body["email"], email);
+    }
 }
