@@ -24,7 +24,7 @@ input::placeholder,textarea::placeholder{color:#81928e}
 .icon{width:19px;height:19px;flex:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.8;fill:none}
 .symbols,.sr{width:1px;height:1px;position:absolute;clip-path:inset(50%);overflow:hidden}
 .brand{display:flex;gap:10px;align-items:center;color:#143c34;font-weight:730;font-size:21px;letter-spacing:-.75px;white-space:nowrap}
-.brand svg{width:34px;height:34px;color:var(--green)}
+.brand img{width:34px;height:34px}
 .primary{background:var(--green);color:white;min-height:40px;padding:9px 18px}
 .primary:hover{color:#fff;background:#095448}
 .control{display:flex;align-items:center;gap:10px;border:1px solid #d4dfd9;border-radius:10px;color:var(--muted);padding:0 14px;background:white}
@@ -142,7 +142,7 @@ pre{font:inherit;white-space:pre-wrap;overflow-wrap:anywhere}
   .lede{margin-bottom:22px;font-size:14px}
   .topbar{gap:10px;flex-wrap:wrap;padding:12px 16px}
   .topbar .brand{font-size:19px}
-  .topbar .brand svg{width:30px;height:30px}
+  .topbar .brand img{width:30px;height:30px}
   .topbar .primary{font-size:14px;padding:8px 13px;min-height:36px}
   #lock span{display:none}
   .switch{order:4;width:100%}

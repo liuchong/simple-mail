@@ -4337,3 +4337,26 @@ fn test_database() -> String {
     std::env::var("SIMPLE_MAIL_TEST_REDIS_URL")
         .unwrap_or_else(|_| "redis://127.0.0.1:6379/15".to_owned())
 }
+
+#[tokio::test]
+async fn web_inbox_serves_its_logo_before_login() {
+    let app = api_router(Arc::new(ApiState {
+        config: test_config(50),
+        redis: test_redis().await,
+        stats: Arc::new(Stats::default()),
+    }));
+    let get = |path: &str| Request::builder().uri(path).body(Body::empty()).unwrap();
+    let page = app.clone().oneshot(get("/")).await.unwrap();
+    let bytes = axum::body::to_bytes(page.into_body(), 65536).await.unwrap();
+    let page = std::str::from_utf8(&bytes).unwrap();
+    assert!(page.contains("href=\"/assets/logo.svg\""));
+    assert!(page.contains("src=\"/assets/logo.svg\""));
+    let logo = app.oneshot(get("/assets/logo.svg")).await.unwrap();
+    assert_eq!(logo.status(), StatusCode::OK);
+    assert_eq!(
+        logo.headers()["content-type"],
+        "image/svg+xml; charset=utf-8"
+    );
+    let svg = axum::body::to_bytes(logo.into_body(), 8192).await.unwrap();
+    assert_eq!(&svg[..], include_bytes!("web/assets/logo.svg"));
+}

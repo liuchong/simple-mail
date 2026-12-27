@@ -5,15 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f7f2">
   <title>Simple Mail · 个人邮箱</title>
+  <link rel="icon" type="image/svg+xml" href="/assets/logo.svg">
   <link rel="stylesheet" href="/assets/app.css">
   <script defer src="/assets/app.js"></script>
 </head>
 <body>
   <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
-    <symbol id="mark" viewBox="0 0 32 32">
-      <rect width="32" height="32" rx="9" fill="currentColor" stroke="none"/>
-      <path d="M6 10.5 16 18l10-7.5M6 21.5h20" fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round" stroke-width="2.3"/>
-    </symbol>
     <symbol id="mail" viewBox="0 0 24 24"><rect x="2.5" y="4.5" width="19" height="15" rx="3"/><path d="m3 6 9 7 9-7"/></symbol>
     <symbol id="key" viewBox="0 0 24 24"><path d="M14 14a6 6 0 1 0-4-4l-7 7v4h4v-3h3v-2z"/><circle cx="16" cy="8" r="1"/></symbol>
     <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></symbol>
@@ -29,7 +26,7 @@
   <main id="gate" class="gate">
     <div class="letter">
       <div class="cover">
-        <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Simple Mail</div>
+        <div class="brand"><img src="/assets/logo.svg" width="34" height="34" alt="">Simple Mail</div>
         <svg class="landscape" aria-hidden="true" viewBox="0 0 520 480">
           <defs>
             <clipPath id="art"><rect x="91" y="49" width="330" height="366"/></clipPath>
@@ -80,7 +77,7 @@
   </main>
   <div id="shell" class="shell" hidden>
     <header class="topbar">
-      <div class="brand"><svg aria-hidden="true"><use href="#mark"/></svg>Simple Mail</div>
+      <div class="brand"><img src="/assets/logo.svg" width="34" height="34" alt="">Simple Mail</div>
       <form id="switch-form" class="switch control">
         <label class="sr" for="mailbox">切换邮箱地址</label>
         <input id="mailbox" type="email" required spellcheck="false" autocomplete="off">

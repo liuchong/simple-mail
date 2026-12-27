@@ -6,6 +6,10 @@ use axum::Router;
 pub(super) fn routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
     Router::new()
         .route(
+            "/assets/logo.svg",
+            get(|| async { asset("image/svg+xml", include_str!("assets/logo.svg")) }),
+        )
+        .route(
             "/",
             get(|| async { asset("text/html", include_str!("assets/index.html")) }),
         )

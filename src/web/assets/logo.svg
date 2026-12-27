@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96" role="img" aria-labelledby="title">
+  <title id="title">Simple Mail</title>
+  <rect width="96" height="96" rx="25" fill="#10594f"/>
+  <circle cx="48" cy="30" r="12" fill="#ff976e"/>
+  <path d="M14 34a4 4 0 0 1 6.4-3.2L48 51.5l27.6-20.7A4 4 0 0 1 82 34v31a9 9 0 0 1-9 9H23a9 9 0 0 1-9-9z" fill="#fff9e9"/>
+  <path d="m15 69 22-16.5L48 61l11-8.5L81 69a9 9 0 0 1-8 5H23a9 9 0 0 1-8-5" fill="#9edcca"/>
+  <path d="m14 37 34 25.5L82 37" fill="none" stroke="#10594f" stroke-width="5" stroke-linejoin="round"/>
+</svg>
